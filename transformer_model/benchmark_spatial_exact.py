@@ -317,22 +317,28 @@ def _target_matrix(protocol, *, mua_root):
 
 
 def _loocv_select_numpy(eigenvalues, eigenvectors, targets, alphas):
-    """Reference NumPy formula for RidgeCV(gcv_mode='eigen', alpha_per_target=True).
+    """Numerically centered eigen-GCV: select one alpha per target.
 
-    Centered kernel includes a zero eigendirection for the intercept. Residual
-    operator Q_alpha = alpha*(K+alpha I)^-1 - 11^T/n. LOO residual_i =
-    (Q_alpha y)_i / (Q_alpha)_ii. Return one alpha per target.
+    Use the same inverse weights in both the diagonal and its intercept
+    correction, avoiding cancellation against an assumed exact zero eigenvalue.
     """
     eigenvalues = np.maximum(eigenvalues,0.)
     centered = targets-targets.mean(axis=0)
     uy = eigenvectors.T@centered
     u2 = eigenvectors**2
+    q1 = eigenvectors.T@np.ones(len(targets),dtype=eigenvectors.dtype)
     errors = []
     for a in alphas:
-        q = a/(eigenvalues+a)
-        diag = u2@q-1/len(targets)
-        loo = (eigenvectors@(q[:,None]*uy))/diag[:,None]
-        errors.append((loo**2).mean(axis=0))
+        weights = 1.0/(eigenvalues+float(a))
+        diag = u2@weights-(eigenvectors@(weights*q1))/len(targets)
+        if not np.isfinite(diag).all() or np.any(diag<=1.e-14):
+            errors.append(np.full(targets.shape[1],np.inf))
+            continue
+        loo = (eigenvectors@(weights[:,None]*uy))/diag[:,None]
+        errors.append(np.where(np.isfinite(loo).all(axis=0),
+                               (loo**2).mean(axis=0),np.inf))
+    if np.isinf(errors).all(axis=0).any():
+        raise FloatingPointError('LOOCV failed for at least one target')
     return np.asarray(alphas)[np.asarray(errors).argmin(axis=0)]
 
 
@@ -342,12 +348,13 @@ def _loocv_select_gpu(eigval,eigvec,targets,alphas):
     n,p = targets.shape
     uy = eigvec.T @ (targets-targets.mean(dim=0,keepdim=True))
     u2 = eigvec.square()
+    q1 = eigvec.T @ torch.ones((n,),device=targets.device,dtype=eigvec.dtype)
     mse = []
     for a in alphas:
-        weight = float(a)/(eigval+float(a))
-        diag = u2@weight - 1.0/n
-        # A nonpositive influence diagonal means the LOO estimate is unstable.
-        if bool((diag <= 1.e-14).any()):
+        weight = 1.0/(eigval.clamp_min(0)+float(a))
+        diag = u2@weight - (eigvec@(weight*q1))/n
+        # Guard true numerical singularities, not an assumed zero intercept mode.
+        if bool(((diag <= 1.e-14) | ~torch.isfinite(diag)).any()):
             mse.append(torch.full((p,),float('inf'),device=targets.device,
                                   dtype=torch.float64))
             continue
@@ -367,15 +374,14 @@ def _score_original(protocol, *, pred, targets, reps, source_paths):
     """Apply verbatim public BBScore split-half and Pearson metric functions."""
     half = _source_function(source_paths['split_half'],'split_half_consistency')
     pearson = _source_function(source_paths['scorer'],'pearson_correlation_scorer')
-    # TVSDAssembly.prepare_data computes the same split half *twice*: once
-    # while preparing train data, and again while preparing test data.
+    # BBScore takes the ceiling from its first get_assembly(train=True) call;
+    # the separate test assembly discards its independently drawn ceiling.
     # The upstream RNG is global/unseeded; using 42 is a documented choice.
     rng = np.random.RandomState(ORIGINAL_SCORE_SEED)
-    reliability = None
-    for _ in (True,False):
-        reliabilities = [half(reps[:,:,lo:hi],n_splits=50,rng=rng)
-                         for lo,hi in ((0,512),(512,1024))]
-        reliability = np.concatenate(reliabilities)
+    reliability = np.concatenate([
+        half(reps[:,:,lo:hi],n_splits=50,rng=rng)
+        for lo,hi in ((0,512),(512,1024))
+    ])
     raw = np.asarray([np.corrcoef(targets[:,i],pred[:,i])[0,1]
                       for i in range(1024)])
     bbscore = np.asarray([pearson(targets[:,i],pred[:,i])

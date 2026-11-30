@@ -1,0 +1,84 @@
+#!/bin/bash
+#PBS -N sinz_mua_small
+#PBS -q gpu
+#PBS -l select=1:ncpus=2:mem=8gb:ngpus=1:gpu_mem=8gb:gpu_cap=compute_75:scratch_local=2gb
+#PBS -l walltime=48:00:00
+
+# A short, bounded MUA smoke test by default. Set MUA_MODE=train only after
+# the smoke test passes. Use a NEW candidate ID for the full run: the registry
+# permits only one run per candidate/member, including completed dry runs.
+set -euo pipefail
+ROOT=$(realpath /storage/brno2/home/jonas_prokop/visual_models)
+CODE="$ROOT/code/papala_tsvd_trainer"
+SIF="$ROOT/containers/tvsd-bookworm.sif"
+PY=/mnt/tvsd/envs/tvsd-py39-bookworm/bin/python
+: "${PBS_JOBID:?Submit through PBS}"
+: "${MUA_CANDIDATE_ID:?Pass -v MUA_CANDIDATE_ID=<uuid>}"
+MUA_MODE="${MUA_MODE:-smoke}"
+[[ "$MUA_MODE" == smoke || "$MUA_MODE" == train ]] || {
+  echo 'MUA_MODE must be smoke or train' >&2; exit 2;
+}
+test -f "$SIF"
+test -x "$ROOT/envs/tvsd-py39-bookworm/bin/python"
+mkdir -p "$ROOT/logs" "$ROOT/cache/huggingface/hub" "$ROOT/cache/torch"
+exec >"$ROOT/logs/sinz_mua_${MUA_MODE}.${PBS_JOBID}.log" 2>&1
+printf 'START %s host=%s job=%s mode=%s\n' "$(date -Is)" "$(hostname)" "$PBS_JOBID" "$MUA_MODE"
+
+export SINGULARITYENV_PYTHONPATH=/project
+export SINGULARITYENV_PYTHONNOUSERSITE=1
+export SINGULARITYENV_HF_HOME=/mnt/tvsd/cache/huggingface
+export SINGULARITYENV_HF_HUB_CACHE=/mnt/tvsd/cache/huggingface/hub
+export SINGULARITYENV_HF_HUB_OFFLINE=1
+export SINGULARITYENV_TRANSFORMERS_OFFLINE=1
+export SINGULARITYENV_TORCH_HOME=/mnt/tvsd/cache/torch
+export SINGULARITYENV_PYTHONUNBUFFERED=1
+export SINGULARITYENV_CUDA_DEVICE_ORDER=PCI_BUS_ID
+export SINGULARITYENV_OPENBLAS_NUM_THREADS=2
+export SINGULARITYENV_OMP_NUM_THREADS=2
+
+# PBS sometimes supplies a GPU UUID, whereas CUDA inside the container needs
+# the corresponding visible device index.
+if [[ "${CUDA_VISIBLE_DEVICES:-}" == GPU-* && "$CUDA_VISIBLE_DEVICES" != *,* ]]; then
+  index=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | \
+          awk -F, -v uuid="$CUDA_VISIBLE_DEVICES" \
+          '{gsub(/^[ \t]+|[ \t]+$/, "", $1);gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2==uuid) print $1}')
+  [[ "$index" =~ ^[0-9]+$ ]] || { echo 'PBS GPU UUID not found' >&2; exit 4; }
+  export SINGULARITYENV_CUDA_VISIBLE_DEVICES="$index"
+fi
+
+# Catch the previous failure (ConvNeXt missing from the offline HF cache)
+# before loading images or entering the training loop.
+singularity exec \
+  --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
+  --pwd /project "$SIF" "$PY" - "$MUA_CANDIDATE_ID" <<'PY'
+import sys
+from sinz_model.orchestrator import RunRegistry
+from transformers import ConvNextV2ForImageClassification
+
+reg = RunRegistry('/mnt/tvsd/results/sinz_mua_v1/results.sqlite')
+cfg = reg.get_candidate_config(sys.argv[1])
+if reg.list_runs(candidate_id=sys.argv[1], member_index=0):
+    raise RuntimeError('Candidate/member 0 already has a run; create a fresh candidate')
+assert cfg['data']['root'] == '/mnt/tvsd/data/tvsd_papale_mua_v1/model_dataset'
+assert cfg['training']['loss']['kind'] == 'mse'
+assert cfg['model']['output']['activation'] == 'identity'
+bc = cfg['model']['backbone']
+model = ConvNextV2ForImageClassification.from_pretrained(
+    bc['model_id'], revision=bc.get('revision'), local_files_only=True)
+print('OFFLINE BACKBONE OK:', bc['model_id'], flush=True)
+del model
+PY
+
+train_args=()
+if [[ "$MUA_MODE" == smoke ]]; then
+  train_args=(--dry-run --limit-train-batches 2 --limit-val-batches 2)
+fi
+
+singularity exec --nv \
+  --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
+  --pwd /project "$SIF" "$PY" -m sinz_model.cli train \
+  --output-root /mnt/tvsd/results/sinz_mua_v1 \
+  --candidate-id "$MUA_CANDIDATE_ID" --member 0 \
+  --notes "Papale MUA ${MUA_MODE} small GPU" "${train_args[@]}"
+
+printf 'FINISH %s mode=%s\n' "$(date -Is)" "$MUA_MODE"
