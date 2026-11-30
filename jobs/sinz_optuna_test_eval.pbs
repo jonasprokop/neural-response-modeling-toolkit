@@ -1,0 +1,80 @@
+#!/bin/bash
+#PBS -N sinz_track_eval
+#PBS -q gpu
+#PBS -l select=1:ncpus=4:mem=16gb:ngpus=1:gpu_mem=8gb:gpu_cap=compute_75:scratch_local=5gb
+#PBS -l walltime=06:00:00
+
+set -euo pipefail
+ROOT=$(realpath /storage/brno2/home/jonas_prokop/visual_models)
+CODE="$ROOT/code/papala_tsvd_trainer"
+SIF="$ROOT/containers/tvsd-bookworm.sif"
+PY39=/mnt/tvsd/envs/tvsd-py39-bookworm/bin/python
+PY10="$ROOT/envs/zwm-py310/bin/python"
+: "${SINZ_TEST_MANIFEST:?Missing frozen evaluation manifest}"
+: "${PBS_ARRAY_INDEX:?Requires PBS array}"
+: "${PBS_JOBID:?Requires PBS job}"
+case "$SINZ_TEST_MANIFEST" in
+  "$ROOT"/*) ;;
+  *) echo 'Evaluation manifest must reside under Brno2 visual_models' >&2; exit 2 ;;
+esac
+test -f "$SIF" && test -x "$PY10" && test -f "$SINZ_TEST_MANIFEST"
+mkdir -p "$ROOT/logs" "$ROOT/cache/huggingface/hub"
+exec > "$ROOT/logs/sinz_track_eval.${PBS_JOBID}.log" 2>&1
+echo "START $(date -Is) host=$(hostname) job=$PBS_JOBID index=$PBS_ARRAY_INDEX"
+
+mapfile -t TASK < <(PYTHONPATH="$CODE" "$PY10" -m evaluation.optuna_test_batch \
+  verify-record --manifest "$SINZ_TEST_MANIFEST" --index "$PBS_ARRAY_INDEX")
+test "${#TASK[@]}" -eq 2 || { echo 'Cannot resolve frozen trial task' >&2; exit 2; }
+TRIAL_DIR="${TASK[0]}"
+RUN_ID="${TASK[1]}"
+EVAL="$TRIAL_DIR/runs/$RUN_ID/evaluation_recheck"
+PRED="$EVAL/predictions.npz"
+SCORES="$EVAL/protocol_scores_v1.npz"
+SCORES_JSON="$EVAL/protocol_scores_v1.json"
+echo "TRIAL=$TRIAL_DIR RUN_ID=$RUN_ID"
+
+if [ -s "$SCORES" ] && [ -s "$SCORES_JSON" ] && [ -s "$PRED" ]; then
+  echo 'SKIP: previously completed predictions and protocol scores'
+  exit 0
+fi
+
+export SINGULARITYENV_PYTHONPATH=/project
+export SINGULARITYENV_PYTHONNOUSERSITE=1
+export SINGULARITYENV_HF_HOME=/mnt/tvsd/cache/huggingface
+export SINGULARITYENV_HF_HUB_CACHE=/mnt/tvsd/cache/huggingface/hub
+export SINGULARITYENV_HF_HUB_OFFLINE=1
+export SINGULARITYENV_TRANSFORMERS_OFFLINE=1
+export SINGULARITYENV_TORCH_HOME=/mnt/tvsd/cache/torch
+export SINGULARITYENV_PYTHONUNBUFFERED=1
+export SINGULARITYENV_CUDA_DEVICE_ORDER=PCI_BUS_ID
+export SINGULARITYENV_OMP_NUM_THREADS=4
+export SINGULARITYENV_OPENBLAS_NUM_THREADS=4
+export SINGULARITYENV_MKL_NUM_THREADS=4
+
+# PBS may assign a UUID; older PyTorch inside Singularity expects a local index.
+if [[ "${CUDA_VISIBLE_DEVICES:-}" == GPU-* && "${CUDA_VISIBLE_DEVICES}" != *,* ]]; then
+  GPU_INDEX=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | \
+    awk -F, -v uuid="$CUDA_VISIBLE_DEVICES" \
+      '{gsub(/^[ \t]+|[ \t]+$/, "", $1); gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2==uuid) print $1}')
+  [[ "$GPU_INDEX" =~ ^[0-9]+$ ]] || { echo 'PBS GPU UUID not found on node' >&2; exit 4; }
+  export SINGULARITYENV_CUDA_VISIBLE_DEVICES="$GPU_INDEX"
+fi
+
+if [ ! -s "$PRED" ]; then
+  echo 'GPU inference: loading registered best checkpoint'
+  singularity exec --nv \
+    --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
+    "$SIF" "$PY39" -m sinz_model.cli eval \
+      --output-root /mnt/tvsd/results --run-id "$RUN_ID" --save-predictions
+fi
+test -s "$PRED" || { echo 'Inference produced no predictions' >&2; exit 5; }
+
+if [ ! -e "$SCORES" ] && [ ! -e "$SCORES_JSON" ]; then
+  echo 'CPU: calculating Cadena FEVE and ZWM BBScore'
+  PYTHONPATH="$CODE" "$PY10" -m evaluation.compare_evaluations \
+    --predictions "$PRED" --output "$SCORES" > "$EVAL/protocol_scoring_stdout.json"
+fi
+test -s "$SCORES" && test -s "$SCORES_JSON" || {
+  echo 'Incomplete protocol scores (inspect partial output before resubmission)' >&2; exit 6;
+}
+echo "FINISH $(date -Is) run=$RUN_ID"
