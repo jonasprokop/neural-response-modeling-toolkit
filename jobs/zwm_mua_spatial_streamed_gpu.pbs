@@ -1,0 +1,91 @@
+#!/bin/bash
+#PBS -N zwm_mua_streamed
+#PBS -q gpu
+#PBS -l select=1:ncpus=4:mem=16gb:ngpus=1:gpu_mem=14gb:scratch_local=5gb
+#PBS -l walltime=48:00:00
+
+# For >=30 GiB VRAM, override the complete select request at qsub time:
+#   -l select=1:ncpus=4:mem=16gb:ngpus=1:gpu_mem=30gb:scratch_local=5gb
+set -euo pipefail
+ROOT=$(realpath /storage/brno2/home/jonas_prokop/visual_models)
+CODE="$ROOT/code/papala_tsvd_trainer"
+SIF="$ROOT/containers/tvsd-bookworm.sif"
+# Override for Blackwell if the default environment lacks sm_120 support.
+PY=${ZWM_STREAM_PY:-/mnt/tvsd/envs/zwm-py310/bin/python}
+: "${PBS_JOBID:?Requires a PBS job}"
+: "${ZWM_STREAM_VARIANT:?Set ZWM_STREAM_VARIANT=mem16 or mem32}"
+case "$ZWM_STREAM_VARIANT" in
+  mem16|mem32) ;;
+  *) echo "Unsupported variant: $ZWM_STREAM_VARIANT" >&2; exit 2 ;;
+esac
+mkdir -p "$ROOT/logs"
+exec > "$ROOT/logs/zwm_mua_streamed.${ZWM_STREAM_VARIANT}.${PBS_JOBID}.log" 2>&1
+trap 'rc=$?; echo "EXIT $(date -Is) code=$rc"' EXIT
+echo "START $(date -Is) host=$(hostname) variant=$ZWM_STREAM_VARIANT"
+echo "PBS GPU mask: ${CUDA_VISIBLE_DEVICES:-unset}"
+export SINGULARITYENV_PYTHONPATH=/project:/mnt/tvsd/code/ZWM
+export SINGULARITYENV_PYTHONDONTWRITEBYTECODE=1
+export SINGULARITYENV_OMP_NUM_THREADS=4
+export SINGULARITYENV_OPENBLAS_NUM_THREADS=4
+export SINGULARITYENV_CUDA_DEVICE_ORDER=PCI_BUS_ID
+if [[ "${CUDA_VISIBLE_DEVICES:-}" == GPU-* && "${CUDA_VISIBLE_DEVICES}" != *,* ]]; then
+  index=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | \
+          awk -F, -v uuid="$CUDA_VISIBLE_DEVICES" '{gsub(/^[ \t]+|[ \t]+$/, "", $1);gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2==uuid) print $1}')
+  [[ "$index" =~ ^[0-9]+$ ]] || { echo 'PBS GPU UUID not found' >&2; exit 4; }
+  export SINGULARITYENV_CUDA_VISIBLE_DEVICES="$index"
+fi
+
+# Early, executable compatibility check on the GPU PBS actually assigned.
+singularity exec --nv --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
+  --pwd /project "$SIF" "$PY" - <<'PY'
+import torch
+print('Torch:',torch.__version__,'CUDA:',torch.version.cuda,flush=True)
+if not torch.cuda.is_available():
+    raise RuntimeError('No CUDA device in the selected container environment')
+device=torch.cuda.get_device_properties(0)
+print('GPU:',device.name,'capability:',device.major,device.minor,
+      'VRAM GiB:',round(device.total_memory/2**30,2),flush=True)
+if (device.major,device.minor)==(12,0) and (
+        torch.version.cuda is None or
+        tuple(int(x) for x in torch.version.cuda.split('.')[:2]) < (12,8)):
+    raise RuntimeError('RTX 50 requires CUDA 12.8+ PyTorch build')
+a=torch.randn(64,64,device='cuda',dtype=torch.float64)
+b=(a@a.T)
+torch.linalg.eigh(b)
+torch.cuda.synchronize()
+print('FP64 matmul and CUDA eigh smoke: PASS',flush=True)
+PY
+
+if [[ "${ZWM_STREAM_CHECK_ONLY:-0}" == 1 ]]; then
+  echo 'GPU compatibility preflight succeeded; no Gram work started.'
+  exit 0
+fi
+
+if [[ "$ZWM_STREAM_VARIANT" == mem16 ]]; then
+  panel_rows=${ZWM_STREAM_PANEL_ROWS:-3000}
+else
+  panel_rows=${ZWM_STREAM_PANEL_ROWS:-7000}
+fi
+echo "Panel rows: $panel_rows"
+extra=()
+if [[ "${ZWM_STREAM_MAX_PANELS:-0}" != 0 ]]; then
+  extra=(--max-panels "$ZWM_STREAM_MAX_PANELS")
+  echo "Pilot panels: $ZWM_STREAM_MAX_PANELS"
+fi
+binds=(--bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd")
+if [[ "${ZWM_STREAM_STAGE:-0}" == 1 ]]; then
+  : "${SCRATCHDIR:?Requires a local PBS scratch directory}"
+  binds+=(--bind "$SCRATCHDIR:/worker")
+  extra+=(--stage-path /worker/full_spatial_features.npy)
+  echo "Local scratch staging requested: $SCRATCHDIR"
+  echo 'Request scratch_local=85gb at qsub time; the default 5gb is insufficient.'
+fi
+singularity exec --nv "${binds[@]}" \
+  --pwd /project "$SIF" "$PY" \
+  -m transformer_model.benchmark_spatial_streamed \
+  --source /mnt/tvsd/results/zwm_v1_paper_mua_spatial_exact_h100 \
+  --output "/mnt/tvsd/results/zwm_v1_paper_mua_spatial_exact_${ZWM_STREAM_VARIANT}" \
+  --panel-rows "$panel_rows" --batch-rows 128 --feature-tile 4096 \
+  "${extra[@]}"
+
+echo "FINISH $(date -Is)"
