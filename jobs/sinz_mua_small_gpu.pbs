@@ -7,22 +7,32 @@
 # A short, bounded MUA smoke test by default. Set MUA_MODE=train only after
 # the smoke test passes. Use a NEW candidate ID for the full run: the registry
 # permits only one run per candidate/member, including completed dry runs.
-set -euo pipefail
+set -Eeuo pipefail
 ROOT=$(realpath /storage/brno2/home/jonas_prokop/visual_models)
 CODE="$ROOT/code/papala_tsvd_trainer"
 SIF="$ROOT/containers/tvsd-bookworm.sif"
 PY=/mnt/tvsd/envs/tvsd-py39-bookworm/bin/python
+MUA_MODE="${MUA_MODE:-smoke}"
+
+# Begin logging before PBS environment and filesystem preflight checks.
+# Early errors otherwise leave no sinz_mua_smoke log or registry record.
+mkdir -p "$ROOT/logs"
+LOG_FILE="$ROOT/logs/sinz_mua_${MUA_MODE}.${PBS_JOBID:-nojob}.log"
+exec >"$LOG_FILE" 2>&1
+trap 'rc=$?; printf "ERROR line=%s exit=%s command=%s\n" "$LINENO" "$rc" "$BASH_COMMAND" >&2' ERR
+trap 'rc=$?; printf "EXIT %s exit=%s\n" "$(date -Is)" "$rc"' EXIT
+printf 'START %s host=%s job=%s mode=%s\n' "$(date -Is)" "$(hostname)" "${PBS_JOBID:-unset}" "$MUA_MODE"
+
 : "${PBS_JOBID:?Submit through PBS}"
 : "${MUA_CANDIDATE_ID:?Pass -v MUA_CANDIDATE_ID=<uuid>}"
-MUA_MODE="${MUA_MODE:-smoke}"
 [[ "$MUA_MODE" == smoke || "$MUA_MODE" == train ]] || {
   echo 'MUA_MODE must be smoke or train' >&2; exit 2;
 }
 test -f "$SIF"
-test -x "$ROOT/envs/tvsd-py39-bookworm/bin/python"
-mkdir -p "$ROOT/logs" "$ROOT/cache/huggingface/hub" "$ROOT/cache/torch"
-exec >"$ROOT/logs/sinz_mua_${MUA_MODE}.${PBS_JOBID}.log" 2>&1
-printf 'START %s host=%s job=%s mode=%s\n' "$(date -Is)" "$(hostname)" "$PBS_JOBID" "$MUA_MODE"
+# The venv executable resolves to /usr/local/bin/python3.9 inside Singularity.
+# It is deliberately not executable on the PBS host, so do not test it there.
+# The container preflight below verifies the interpreter and HF model instead.
+mkdir -p "$ROOT/cache/huggingface/hub" "$ROOT/cache/torch"
 
 export SINGULARITYENV_PYTHONPATH=/project
 export SINGULARITYENV_PYTHONNOUSERSITE=1
