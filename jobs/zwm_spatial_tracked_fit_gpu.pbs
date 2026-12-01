@@ -1,0 +1,108 @@
+#!/bin/bash
+#PBS -N zwm_track_fit
+#PBS -q gpu
+#PBS -l select=1:ncpus=4:mem=16gb:ngpus=1:gpu_mem=24gb:scratch_local=10gb
+#PBS -l walltime=48:00:00
+
+# Requires a completed, validated shared MUA spatial Gram and a frozen
+# tracked_protocol.json created by benchmark_spatial_tracked --phase prepare.
+# Pilot: qsub -v ZWM_TRACK_SHARD_INDEX=0,ZWM_TRACK_MAX_GROUPS=1 SCRIPT
+# Full:  qsub -J 0-7%2 SCRIPT
+
+set -euo pipefail
+ROOT=$(realpath /storage/brno2/home/jonas_prokop/visual_models)
+CODE="$ROOT/code/papala_tsvd_trainer"
+SIF="$ROOT/containers/tvsd-bookworm.sif"
+PY=/mnt/tvsd/envs/zwm-py310/bin/python
+GRAM="$ROOT/results/zwm_v1_paper_mua_spatial_exact_mem16"
+OUT="$ROOT/results/zwm_v1_tracked_spatial_exact_mem16"
+INDEX=${PBS_ARRAY_INDEX:-${ZWM_TRACK_SHARD_INDEX:-}}
+: "${PBS_JOBID:?Requires PBS}"
+: "${INDEX:?Set ZWM_TRACK_SHARD_INDEX for pilot or use PBS array}"
+[[ "$INDEX" =~ ^[0-9]+$ ]] || { echo "Invalid shard index: $INDEX" >&2; exit 2; }
+MAX_GROUPS=${ZWM_TRACK_MAX_GROUPS:-0}
+[[ "$MAX_GROUPS" =~ ^[0-9]+$ ]] || { echo "Invalid max groups: $MAX_GROUPS" >&2; exit 2; }
+: "${SCRATCHDIR:?Requires 10gb local scratch}"
+
+mkdir -p "$ROOT/logs"
+exec > "$ROOT/logs/zwm_tracked_fit.${PBS_JOBID}.log" 2>&1
+trap 'rc=$?; echo "EXIT $(date -Is) code=$rc"' EXIT
+echo "START $(date -Is) host=$(hostname) index=$INDEX max_groups=$MAX_GROUPS"
+test -f "$GRAM/exact/gram_manifest.json" || { echo 'Missing shared Gram' >&2; exit 3; }
+test -f "$GRAM/exact/validation.json" || { echo 'Missing Gram validation' >&2; exit 3; }
+test -f "$OUT/tracked_protocol.json" || { echo 'Run tracked prepare first' >&2; exit 3; }
+test -f "$SIF" || { echo 'Missing Singularity image' >&2; exit 3; }
+
+python3 - "$GRAM/exact/validation.json" "$OUT/tracked_protocol.json" "$INDEX" <<'PY'
+import json
+import math
+import sys
+
+validation = json.load(open(sys.argv[1]))
+if int(validation.get('sample_rows', 0)) < 300:
+    raise SystemExit('Gram must be validated on at least 300 sampled rows')
+for name in ('direct_relative_max', 'row_sum_relative_max',
+             'symmetry_relative_max', 'test_relative_max'):
+    value = float(validation[name])
+    if not math.isfinite(value) or value > 1e-10:
+        raise SystemExit(f'Gram validation failed: {name}={value}')
+frozen = json.load(open(sys.argv[2]))
+index = int(sys.argv[3])
+if not 0 <= index < int(frozen['shards']):
+    raise SystemExit(f'Invalid shard {index} for {frozen["shards"]} shards')
+print(f'VALIDATION PASS: {validation["sample_rows"]} sampled rows; '
+      f'shard {index}/{frozen["shards"]}', flush=True)
+PY
+
+# Each worker stages the same immutable FP64 Gram once. Random submatrix
+# indexing of the NFS memmap otherwise rereads ~100GB per shard.
+LOCAL_GRAM="$SCRATCHDIR/zwm_train_gram.npy"
+echo "STAGING $(date -Is) 3.7GiB Gram to $LOCAL_GRAM"
+cp "$GRAM/exact/gram_train.npy" "$LOCAL_GRAM"
+[[ "$(stat -c%s "$GRAM/exact/gram_train.npy")" == \
+   "$(stat -c%s "$LOCAL_GRAM")" ]] || { echo 'Staged Gram size mismatch' >&2; exit 3; }
+echo "STAGED $(date -Is)"
+
+export SINGULARITYENV_PYTHONPATH=/project:/mnt/tvsd/code/ZWM
+export SINGULARITYENV_PYTHONDONTWRITEBYTECODE=1
+export SINGULARITYENV_OMP_NUM_THREADS=4
+export SINGULARITYENV_OPENBLAS_NUM_THREADS=4
+export SINGULARITYENV_MKL_NUM_THREADS=4
+export SINGULARITYENV_CUDA_DEVICE_ORDER=PCI_BUS_ID
+if [[ "${CUDA_VISIBLE_DEVICES:-}" == GPU-* && "$CUDA_VISIBLE_DEVICES" != *,* ]]; then
+  index=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | \
+          awk -F, -v uuid="$CUDA_VISIBLE_DEVICES" '{gsub(/^[ \t]+|[ \t]+$/, "", $1);gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2==uuid) print $1}')
+  [[ "$index" =~ ^[0-9]+$ ]] || { echo 'PBS GPU UUID not found' >&2; exit 4; }
+  export SINGULARITYENV_CUDA_VISIBLE_DEVICES="$index"
+fi
+
+binds=(--bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd"
+       --bind "$SCRATCHDIR:/mnt/zwm_scratch")
+singularity exec --nv "${binds[@]}" --pwd /project "$SIF" "$PY" - <<'PY'
+import torch
+print('Torch:', torch.__version__, 'CUDA:', torch.version.cuda, flush=True)
+if not torch.cuda.is_available():
+    raise RuntimeError('No CUDA GPU visible')
+gpu = torch.cuda.get_device_properties(0)
+print('GPU:', gpu.name, 'capability:', gpu.major, gpu.minor,
+      'VRAM GiB:', round(gpu.total_memory / 2**30, 2), flush=True)
+if (gpu.major, gpu.minor) == (12, 0) and (
+        torch.version.cuda is None or
+        tuple(map(int, torch.version.cuda.split('.')[:2])) < (12, 8)):
+    raise RuntimeError('Blackwell requires CUDA 12.8+ PyTorch build')
+x = torch.randn((64, 64), device='cuda', dtype=torch.float64)
+torch.linalg.eigh(x @ x.T)
+print('FP64 eigh preflight PASS', flush=True)
+PY
+
+singularity exec --nv "${binds[@]}" --pwd /project "$SIF" "$PY" \
+  -m transformer_model.benchmark_spatial_tracked \
+  --phase fit \
+  --config /project/configs/tvsd_zwm_paper_v1.yaml \
+  --gram-root /mnt/tvsd/results/zwm_v1_paper_mua_spatial_exact_mem16 \
+  --output /mnt/tvsd/results/zwm_v1_tracked_spatial_exact_mem16 \
+  --shard-index "$INDEX" \
+  --max-groups "$MAX_GROUPS" \
+  --local-train-gram /mnt/zwm_scratch/zwm_train_gram.npy
+
+echo "FINISH $(date -Is) shard=$INDEX"
