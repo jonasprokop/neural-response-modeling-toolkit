@@ -1,0 +1,107 @@
+#!/bin/bash
+#PBS -N zwm_spatial_fit
+#PBS -q gpu
+#PBS -l select=1:ncpus=4:mem=16gb:ngpus=1:gpu_mem=30gb:scratch_local=5gb
+#PBS -l walltime=48:00:00
+
+set -euo pipefail
+
+ROOT=$(realpath /storage/brno2/home/jonas_prokop/visual_models)
+CODE="$ROOT/code/papala_tsvd_trainer"
+SIF="$ROOT/containers/tvsd-bookworm.sif"
+PY=/mnt/tvsd/envs/zwm-py310/bin/python
+
+: "${PBS_JOBID:?Requires PBS}"
+
+ZWM_GRAM_VARIANT=${ZWM_GRAM_VARIANT:-mem16}
+ZWM_FIT_TARGET=${ZWM_FIT_TARGET:-mua}
+
+GRAM="$ROOT/results/zwm_v1_paper_mua_spatial_exact_$ZWM_GRAM_VARIANT"
+
+mkdir -p "$ROOT/logs"
+
+LOG="$ROOT/logs/zwm_shared_fit.${ZWM_FIT_TARGET}.${ZWM_GRAM_VARIANT}.${PBS_JOBID}.log"
+
+exec > "$LOG" 2>&1
+
+trap 'rc=$?; echo "EXIT $(date -Is) code=$rc"' EXIT
+
+echo "START $(date -Is)"
+echo "HOST=$(hostname)"
+echo "TARGET=$ZWM_FIT_TARGET"
+echo "GRAM=$GRAM"
+
+test -f "$GRAM/exact/gram_manifest.json" || {
+    echo "Missing completed Gram" >&2
+    exit 3
+}
+
+test -f "$GRAM/exact/validation.json" || {
+    echo "Missing Gram validation" >&2
+    exit 3
+}
+
+export SINGULARITYENV_PYTHONPATH=/project:/mnt/tvsd/code/ZWM
+export SINGULARITYENV_PYTHONDONTWRITEBYTECODE=1
+export SINGULARITYENV_OMP_NUM_THREADS=4
+export SINGULARITYENV_OPENBLAS_NUM_THREADS=4
+export SINGULARITYENV_MKL_NUM_THREADS=4
+export SINGULARITYENV_CUDA_DEVICE_ORDER=PCI_BUS_ID
+
+if [[ "${CUDA_VISIBLE_DEVICES:-}" == GPU-* && \
+      "$CUDA_VISIBLE_DEVICES" != *,* ]]; then
+
+    index=$(nvidia-smi --query-gpu=index,uuid \
+        --format=csv,noheader |
+        awk -F, -v uuid="$CUDA_VISIBLE_DEVICES" '
+            {
+                gsub(/^[ \t]+|[ \t]+$/, "", $1)
+                gsub(/^[ \t]+|[ \t]+$/, "", $2)
+                if ($2 == uuid) print $1
+            }')
+
+    [[ "$index" =~ ^[0-9]+$ ]] || exit 4
+    export SINGULARITYENV_CUDA_VISIBLE_DEVICES="$index"
+fi
+
+singularity exec --nv \
+    --bind "$CODE:/project" \
+    --bind "$ROOT:/mnt/tvsd" \
+    --pwd /project \
+    "$SIF" "$PY" - <<'PY'
+import torch
+
+assert torch.cuda.is_available(), "CUDA unavailable"
+
+gpu = torch.cuda.get_device_properties(0)
+
+print("Torch:", torch.__version__)
+print("CUDA:", torch.version.cuda)
+print("GPU:", gpu.name)
+print("VRAM GiB:", gpu.total_memory / 2**30)
+
+if (gpu.major, gpu.minor) == (12, 0):
+    raise RuntimeError(
+        "Blackwell requires the newer CUDA/PyTorch environment"
+    )
+
+x = torch.randn((64, 64), device="cuda", dtype=torch.float64)
+torch.linalg.eigh(x @ x.T)
+
+print("FP64 CUDA preflight PASS", flush=True)
+PY
+
+singularity exec --nv \
+    --bind "$CODE:/project" \
+    --bind "$ROOT:/mnt/tvsd" \
+    --pwd /project \
+    "$SIF" "$PY" \
+    -m transformer_model.benchmark_spatial_exact \
+    --phase fit \
+    --config /project/configs/tvsd_zwm_paper_mua_v1.yaml \
+    --output "/mnt/tvsd/results/zwm_v1_paper_mua_spatial_exact_$ZWM_GRAM_VARIANT" \
+    --bbscore-root /mnt/tvsd/code/bbscore_public \
+    --mua-root /mnt/tvsd/data/papale_mua_release/TVSD \
+    --layer-index 3
+
+echo "FINISH $(date -Is)"
