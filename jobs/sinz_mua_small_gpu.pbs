@@ -1,12 +1,12 @@
 #!/bin/bash
 #PBS -N sinz_mua_small
 #PBS -q gpu
-#PBS -l select=1:ncpus=2:mem=8gb:ngpus=1:gpu_mem=8gb:gpu_cap=compute_75:scratch_local=2gb
+#PBS -l select=1:ncpus=2:mem=16gb:ngpus=1:gpu_mem=8gb:gpu_cap=compute_75:scratch_local=2gb
 #PBS -l walltime=48:00:00
 
-# A short, bounded MUA smoke test by default. Set MUA_MODE=train only after
-# the smoke test passes. Use a NEW candidate ID for the full run: the registry
-# permits only one run per candidate/member, including completed dry runs.
+# A bounded smoke test by default; MUA_MODE=train starts a new physical run,
+# and MUA_MODE=resume continues an existing run from latest.pt. Do not retry
+# an existing candidate/member with train: the registry rejects duplicates.
 set -Eeuo pipefail
 ROOT=$(realpath /storage/brno2/home/jonas_prokop/visual_models)
 CODE="$ROOT/code/papala_tsvd_trainer"
@@ -25,9 +25,12 @@ printf 'START %s host=%s job=%s mode=%s\n' "$(date -Is)" "$(hostname)" "${PBS_JO
 
 : "${PBS_JOBID:?Submit through PBS}"
 : "${MUA_CANDIDATE_ID:?Pass -v MUA_CANDIDATE_ID=<uuid>}"
-[[ "$MUA_MODE" == smoke || "$MUA_MODE" == train ]] || {
-  echo 'MUA_MODE must be smoke or train' >&2; exit 2;
+[[ "$MUA_MODE" == smoke || "$MUA_MODE" == train || "$MUA_MODE" == resume ]] || {
+  echo 'MUA_MODE must be smoke, train, or resume' >&2; exit 2;
 }
+if [[ "$MUA_MODE" == resume ]]; then
+  : "${MUA_RUN_ID:?Pass -v MUA_RUN_ID=<existing run UUID> for resume}"
+fi
 test -f "$SIF"
 # The venv executable resolves to /usr/local/bin/python3.9 inside Singularity.
 # It is deliberately not executable on the PBS host, so do not test it there.
@@ -60,15 +63,24 @@ fi
 # before loading images or entering the training loop.
 singularity exec \
   --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
-  --pwd /project "$SIF" "$PY" - "$MUA_CANDIDATE_ID" <<'PY'
+  --pwd /project "$SIF" "$PY" - "$MUA_CANDIDATE_ID" "$MUA_MODE" "${MUA_RUN_ID:-}" <<'PY'
 import sys
+from pathlib import Path
 from sinz_model.orchestrator import RunRegistry
 from transformers import ConvNextV2ForImageClassification
 
 reg = RunRegistry('/mnt/tvsd/results/sinz_mua_v1/results.sqlite')
 cfg = reg.get_candidate_config(sys.argv[1])
-if reg.list_runs(candidate_id=sys.argv[1], member_index=0):
-    raise RuntimeError('Candidate/member 0 already has a run; create a fresh candidate')
+if sys.argv[2] == 'resume':
+    run = reg.get_run(sys.argv[3])
+    if str(run['candidate_id']) != sys.argv[1] or int(run['member_index']) != 0:
+        raise RuntimeError('Resume run does not match candidate/member 0')
+    checkpoint = Path(run['run_dir']) / 'checkpoints/latest.pt'
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f'Recovery checkpoint missing: {checkpoint}')
+    print('RESUME CHECKPOINT OK:', checkpoint, flush=True)
+elif reg.list_runs(candidate_id=sys.argv[1], member_index=0):
+    raise RuntimeError('Candidate/member 0 already has a run; use MUA_MODE=resume')
 assert cfg['data']['root'] == '/mnt/tvsd/data/tvsd_papale_mua_v1/model_dataset'
 assert cfg['training']['loss']['kind'] == 'mse'
 assert cfg['model']['output']['activation'] == 'identity'
@@ -79,16 +91,72 @@ print('OFFLINE BACKBONE OK:', bc['model_id'], flush=True)
 del model
 PY
 
-train_args=()
-if [[ "$MUA_MODE" == smoke ]]; then
-  train_args=(--dry-run --limit-train-batches 2 --limit-val-batches 2)
+# Sample the job's cgroup RAM rather than only torch.cuda memory. The sampler
+# survives a SIGKILL of the Python child long enough to show preceding usage.
+monitor_pid=''
+stop_memory_sampler() {
+  local rc=$?
+  trap - EXIT
+  if [[ -n "$monitor_pid" ]]; then
+    kill "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+  fi
+  printf 'EXIT %s exit=%s\n' "$(date -Is)" "$rc"
+  exit "$rc"
+}
+trap stop_memory_sampler EXIT
+
+start_memory_sampler() {
+  local cgpath cgdir usage_file max_file events_file
+  cgpath=$(awk -F: '$1 == "0" {print $3; exit}' /proc/self/cgroup)
+  cgdir="/sys/fs/cgroup${cgpath}"
+  usage_file="$cgdir/memory.current"
+  max_file="$cgdir/memory.max"
+  events_file="$cgdir/memory.events"
+  if [[ "$cgpath" == / || ! -r "$usage_file" ]]; then
+    cgpath=$(awk -F: '$2 ~ /(^|,)memory(,|$)/ {print $3; exit}' /proc/self/cgroup)
+    cgdir="/sys/fs/cgroup/memory${cgpath}"
+    usage_file="$cgdir/memory.usage_in_bytes"
+    max_file="$cgdir/memory.limit_in_bytes"
+    events_file="$cgdir/memory.failcnt"
+  fi
+  if [[ -z "$cgpath" || "$cgpath" == / || ! -r "$usage_file" ]]; then
+    echo 'MEM monitor: job cgroup memory counter unavailable' >&2
+    return 0
+  fi
+  echo "MEM monitor: reading $usage_file every 30 seconds"
+  (
+    trap - ERR EXIT
+    while :; do
+      used=$(<"$usage_file")
+      limit=unknown
+      [[ -r "$max_file" ]] && limit=$(<"$max_file")
+      events=unknown
+      if [[ -r "$events_file" ]]; then
+        events=$(tr '\n' ',' < "$events_file")
+      fi
+      printf 'MEM %s used_mib=%s limit=%s events=%s\n' \
+        "$(date -Is)" "$((used / 1048576))" "$limit" "$events"
+      sleep 30
+    done
+  ) &
+  monitor_pid=$!
+}
+start_memory_sampler
+
+if [[ "$MUA_MODE" == resume ]]; then
+  command_args=(resume --output-root /mnt/tvsd/results/sinz_mua_v1 --run-id "$MUA_RUN_ID")
+else
+  command_args=(train --output-root /mnt/tvsd/results/sinz_mua_v1 \
+    --candidate-id "$MUA_CANDIDATE_ID" --member 0 \
+    --notes "Papale MUA ${MUA_MODE} small GPU")
+  if [[ "$MUA_MODE" == smoke ]]; then
+    command_args+=(--dry-run --limit-train-batches 2 --limit-val-batches 2)
+  fi
 fi
 
 singularity exec --nv \
   --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
-  --pwd /project "$SIF" "$PY" -m sinz_model.cli train \
-  --output-root /mnt/tvsd/results/sinz_mua_v1 \
-  --candidate-id "$MUA_CANDIDATE_ID" --member 0 \
-  --notes "Papale MUA ${MUA_MODE} small GPU" "${train_args[@]}"
+  --pwd /project "$SIF" "$PY" -m sinz_model.cli "${command_args[@]}"
 
 printf 'FINISH %s mode=%s\n' "$(date -Is)" "$MUA_MODE"
