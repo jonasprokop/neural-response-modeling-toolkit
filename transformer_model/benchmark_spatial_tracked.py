@@ -540,7 +540,7 @@ def _report(config, gram_root, output):
                   caveat=('Masked tracked-neuron split-half is adapted, not the '
                           'dense original MUA ceiling; cross-cohort score '
                           'magnitudes are not directly comparable. '
-                          'Layer is the preselected MUA pooled benchmark layer.'))
+                          'Layer index is frozen per Gram; peak-layer selection is descriptive.'))
     _atomic_json(path/'summary.json',result)
     print(json.dumps(result,indent=2),flush=True)
 

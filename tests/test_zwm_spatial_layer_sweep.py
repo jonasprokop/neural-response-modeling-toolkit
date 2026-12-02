@@ -1,0 +1,128 @@
+"""CPU-only checks of 12-layer sweep extraction, mapping and resumability."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+from transformer_model import benchmark_spatial_layer_sweep as sw
+from transformer_model.benchmark_v1 import _atomic_json, _atomic_npz
+
+
+class SweepTests(unittest.TestCase):
+    def test_slot_mapping_skips_preexisting_layer(self):
+        self.assertEqual([sw.layer_for_slot(i) for i in range(11)],
+                         [0,1,2,4,5,6,7,8,9,10,11])
+        for bad in (-1,11,100):
+            with self.assertRaises(ValueError):
+                sw.layer_for_slot(bad)
+
+    def test_validation_marker(self):
+        with TemporaryDirectory() as temp:
+            path=Path(temp)/'exact'
+            path.mkdir()
+            self.assertFalse(sw._valid_validation(temp))
+            data=dict(sample_rows=300,direct_relative_max=1e-14,
+                      test_relative_max=2e-14,symmetry_relative_max=0.0,
+                      row_sum_relative_max=5e-14)
+            _atomic_json(path/'validation.json',data)
+            self.assertTrue(sw._valid_validation(temp))
+            data['sample_rows']=16
+            _atomic_json(path/'validation.json',data)
+            self.assertFalse(sw._valid_validation(temp))
+            data['sample_rows']=300
+            data['direct_relative_max']=1e-8
+            _atomic_json(path/'validation.json',data)
+            self.assertFalse(sw._valid_validation(temp))
+
+    def make_tree(self, temp):
+        root=Path(temp)/'sweep'
+        root.mkdir()
+        base_source=Path(temp)/'base_source'; base_source.mkdir()
+        image_root=Path(temp)/'images';image_root.mkdir()
+        ids=['a','b','c','d']
+        for stem in ids:
+            Image.new('RGB',(3,3),(10,20,30)).save(image_root/f'{stem}.png')
+        base=dict(schema='zwm-papale-mua-exact-full-tokens-v1',
+                  layer=sw.LAYERS[3],layer_index=3,
+                  width=8,chunk_size=2,train_ids=ids[:3],test_ids=ids[3:],
+                  images={k:[f'{k}.png',1,1] for k in ids},
+                  source_config=dict(model=dict(backbone=dict(
+                      model_ref='fake',repo_root='/fake')),
+                      data=dict(image_root=str(image_root))))
+        _atomic_json(base_source/'protocol.json',base)
+        frozen=dict(schema=sw.SCHEMA,root=str(root.resolve()),
+                    layers=list(sw.LAYERS),active_layers=list(sw.SWEEP_LAYERS),
+                    extract_shards=2,base_source=str(base_source),
+                    base_gram=str(Path(temp)/'base_gram'),
+                    base_tracked=str(Path(temp)/'base_tracked'),
+                    base_protocol_sha256=sw.sha256_file(str(base_source/'protocol.json')))
+        _atomic_json(root/'sweep_protocol.json',frozen)
+        for layer in sw.SWEEP_LAYERS:
+            src,_,_=sw.layer_dirs(root,layer,frozen)
+            src.mkdir(parents=True)
+            _atomic_json(src/'protocol.json',dict(base,layer=sw.LAYERS[layer],layer_index=layer))
+        return root, frozen
+
+    def test_shared_forward_and_resume(self):
+        with TemporaryDirectory() as temp:
+            root,frozen=self.make_tree(temp)
+            calls=[]
+            class FakeBank:
+                def __init__(self,model_ref,*,repo_root,layers,pooling):
+                    self.layers=layers
+                    self.closed=False
+                    assert pooling=='flatten'
+                def extract(self,image):
+                    calls.append('forward')
+                    return [np.full((1,8),i,dtype=np.float32)
+                            for i in range(len(self.layers))]
+                def close(self):
+                    self.closed=True
+            with mock.patch('transformer_model.backbones.ZWMLayerBank',FakeBank):
+                sw.extract(root,shard_index=0)
+                sw.extract(root,shard_index=1)
+                self.assertEqual(len(calls),4, 'one forward per unique image, not per layer')
+                sw.extract(root,shard_index=0)
+                sw.extract(root,shard_index=1)
+                self.assertEqual(len(calls),4,'completed chunks should be skipped')
+            for i,layer in enumerate(sw.SWEEP_LAYERS):
+                src,_,_=sw.layer_dirs(root,layer,frozen)
+                with np.load(src/'spatial_chunks'/'0000000.npz') as data:
+                    np.testing.assert_array_equal(data['stimulus_ids'],['a','b'])
+                    np.testing.assert_array_equal(data['features'],np.full((2,8),i))
+            status=sw.status(root)
+            self.assertEqual(len(status),12)
+            self.assertEqual(status[0]['extraction_chunks'],2)
+            # Existing layer-3 products were never written by extraction.
+            self.assertFalse((Path(frozen['base_source'])/'spatial_chunks').exists())
+
+    def test_corrupt_chunk_rejected_not_silently_overwritten(self):
+        with TemporaryDirectory() as temp:
+            root,frozen=self.make_tree(temp)
+            src,_,_=sw.layer_dirs(root,0,frozen)
+            (src/'spatial_chunks').mkdir()
+            _atomic_npz(src/'spatial_chunks'/'0000000.npz',
+                        stimulus_ids=np.asarray(['wrong','b']),
+                        features=np.zeros((2,8),dtype=np.float32))
+            with self.assertRaises(ValueError):
+                sw.extract(root,shard_index=0)
+
+    def test_protocol_mismatch_rejected(self):
+        with TemporaryDirectory() as temp:
+            root,frozen=self.make_tree(temp)
+            src,_,_=sw.layer_dirs(root,1,frozen)
+            broken=json.loads((src/'protocol.json').read_text())
+            broken['test_ids']=['DIFFERENT']
+            _atomic_json(src/'protocol.json',broken)
+            with self.assertRaises(ValueError):
+                sw.status(root)
+
+
+if __name__ == '__main__':
+    unittest.main()

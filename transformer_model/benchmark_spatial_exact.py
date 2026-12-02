@@ -397,7 +397,7 @@ def _score_original(protocol, *, pred, targets, reps, source_paths):
                 n_repeated_images=np.full(1024,100,dtype=np.int32))
 
 
-def _fit(protocol, out, *, mua_root):
+def _fit(protocol, out, *, mua_root, readout_only=False):
     import torch
 
     folder = out/'exact'
@@ -436,6 +436,31 @@ def _fit(protocol, out, *, mua_root):
     chosen = selected.cpu().numpy()
     if not np.isfinite(pred).all():
         raise FloatingPointError('Nonfinite full-space prediction')
+    # Persist the actual trained ridge readout, not just predictions/scores.
+    # Dual coefficients are indexed by protocol.train_ids and can be reused
+    # with a newly constructed full-token cross-Gram for classical stimuli.
+    readout_file = folder/'readout.npz'
+    readout_values = dict(schema=np.asarray('zwm-full-token-dual-ridge-v1'),
+                          protocol_sha256=np.asarray(sha256_file(str(out/'protocol.json'))),
+                          layer=np.asarray(protocol['layer']),
+                          train_stimulus_ids=np.asarray(protocol['train_ids']),
+                          dual=coefficients.cpu().numpy(),
+                          response_mean=center.cpu().numpy().reshape(-1),
+                          alpha_per_channel=chosen)
+    if readout_only:
+        previous = folder/'predictions.npz'
+        if not previous.is_file():
+            raise FileNotFoundError('Cannot export a readout without saved test predictions')
+        with np.load(previous,allow_pickle=False) as saved:
+            if (not np.array_equal(saved['alpha_per_channel'],chosen)
+                    or not np.allclose(saved['prediction'],pred,rtol=1e-6,atol=1e-6)):
+                raise ValueError('Refit differs from existing predictions/alphas; '
+                                 'original MUA outputs were left untouched')
+        _atomic_npz(readout_file,**readout_values)
+        print(f'Saved verified MUA readout without changing original scores: '
+              f'{readout_file}',flush=True)
+        return
+    _atomic_npz(readout_file,**readout_values)
     original = _score_original(protocol,pred=pred,targets=test_np,reps=reps,
                                source_paths=protocol['source_paths'])
     _atomic_npz(folder/'predictions.npz',prediction=pred,response=test_np,
@@ -461,7 +486,7 @@ def _fit(protocol, out, *, mua_root):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--phase',choices=('init','extract','gram','fit','report'),required=True)
+    ap.add_argument('--phase',choices=('init','extract','gram','fit','readout','report'),required=True)
     ap.add_argument('--config',required=True)
     ap.add_argument('--output',required=True)
     ap.add_argument('--bbscore-root',required=True)
@@ -486,8 +511,9 @@ def main(argv=None):
         _extract(cfg,protocol,out,shards=args.shards,shard_index=args.shard_index)
     elif args.phase=='gram':
         _gram(protocol,out,block_width=args.block_width)
-    elif args.phase=='fit':
-        _fit(protocol,out,mua_root=args.mua_root)
+    elif args.phase in ('fit','readout'):
+        _fit(protocol,out,mua_root=args.mua_root,
+             readout_only=args.phase=='readout')
     else:
         print((out/'exact/summary.json').read_text())
 

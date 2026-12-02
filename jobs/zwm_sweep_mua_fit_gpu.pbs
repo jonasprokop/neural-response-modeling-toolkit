@@ -1,0 +1,47 @@
+#!/bin/bash
+#PBS -N zwm_sweep_mua
+#PBS -q gpu
+#PBS -l select=1:ncpus=4:mem=16gb:ngpus=1:gpu_mem=32gb:scratch_local=5gb
+#PBS -l walltime=48:00:00
+# Submit qsub -J '0-11%2' ... after Gram validation. Index 11 exports existing layer-3 readout.
+set -euo pipefail
+source /storage/brno2/home/jonas_prokop/visual_models/code/papala_tsvd_trainer/jobs/zwm_sweep_common.sh
+zwm_sweep_logs mua
+zwm_sweep_env
+# 0..10 are new layers, index 11 exports the original layer-3 dual readout
+# without modifying already-published-in-our-pipeline scores/predictions.
+: "${PBS_ARRAY_INDEX:?Requires array 0..11}"
+[[ "$PBS_ARRAY_INDEX" =~ ^([0-9]|10|11)$ ]] || exit 2
+PHASE=fit
+if [[ "$PBS_ARRAY_INDEX" == 11 ]]; then
+  ZWM_LAYER=3
+  GRAM=/mnt/tvsd/results/zwm_v1_paper_mua_spatial_exact_mem16
+  GRAM_HOST="$ROOT/results/zwm_v1_paper_mua_spatial_exact_mem16"
+  PHASE=readout
+else
+  zwm_sweep_slot_to_layer "$PBS_ARRAY_INDEX"
+  GRAM="$C_SWEEP/layer_$ZWM_LAYER_PAD/gram"
+  GRAM_HOST="$SWEEP/layer_$ZWM_LAYER_PAD/gram"
+  if [[ -f "$GRAM_HOST/exact/summary.json" ]]; then
+    PHASE=readout
+  fi
+fi
+zwm_sweep_check_validation "$GRAM_HOST/exact/validation.json"
+if [[ "$ZWM_LAYER" == 3 ]]; then
+  if [[ -f "$GRAM_HOST/exact/readout.npz" ]]; then
+    echo 'Original layer-3 dual readout already exported.'
+    exit 0
+  fi
+elif [[ -f "$GRAM_HOST/exact/readout.npz" &&
+        -f "$GRAM_HOST/exact/summary.json" &&
+        -f "$GRAM_HOST/exact/predictions.npz" ]]; then
+  echo 'MUA fit, readout and score complete; no recomputation.'
+  exit 0
+fi
+zwm_sweep_gpu_preflight
+zwm_sweep_exec_gpu -m transformer_model.benchmark_spatial_exact \
+  --phase "$PHASE" --config /project/configs/tvsd_zwm_paper_mua_v1.yaml \
+  --output "$GRAM" --bbscore-root /mnt/tvsd/code/bbscore_public \
+  --mua-root /mnt/tvsd/data/papale_mua_release/TVSD \
+  --layer-index "$ZWM_LAYER"
+echo "FINISH $(date -Is) layer=$ZWM_LAYER"

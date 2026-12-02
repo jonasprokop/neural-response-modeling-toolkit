@@ -1,0 +1,20 @@
+#!/bin/bash
+#PBS -N zwm_sweep_extract
+#PBS -q gpu
+#PBS -l select=1:ncpus=4:mem=24gb:ngpus=1:gpu_mem=16gb:scratch_local=5gb
+#PBS -l walltime=48:00:00
+# Submit qsub -J '0-3%2' ... after sweep init. Exactly 4 frozen shards.
+set -euo pipefail
+source /storage/brno2/home/jonas_prokop/visual_models/code/papala_tsvd_trainer/jobs/zwm_sweep_common.sh
+zwm_sweep_logs extract
+zwm_sweep_env
+: "${PBS_ARRAY_INDEX:?Requires extraction array 0..3}"
+[[ "$PBS_ARRAY_INDEX" =~ ^[0-3]$ ]] || exit 2
+zwm_sweep_gpu_preflight
+# Original ZWM ModelFactory resolves its checkpoint relative to ZWM repo CWD.
+singularity exec --nv \
+  --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
+  --pwd /mnt/tvsd/code/ZWM "$SIF" "$PY" \
+  -m transformer_model.benchmark_spatial_layer_sweep \
+  --phase extract --root "$C_SWEEP" --shard-index "$PBS_ARRAY_INDEX"
+echo "FINISH $(date -Is) shard=$PBS_ARRAY_INDEX"

@@ -1,0 +1,38 @@
+#!/bin/bash
+#PBS -N zwm_sweep_track
+#PBS -q gpu
+#PBS -l select=1:ncpus=4:mem=16gb:ngpus=1:gpu_mem=24gb:scratch_local=10gb
+#PBS -l walltime=48:00:00
+# Submit qsub -J '0-87%4' ... after all 11 tracked prepare jobs finish.
+# Array index i -> slot i//8, shard i%8. Frozen 8 shards per layer.
+set -euo pipefail
+source /storage/brno2/home/jonas_prokop/visual_models/code/papala_tsvd_trainer/jobs/zwm_sweep_common.sh
+zwm_sweep_logs tracked_fit
+zwm_sweep_env
+: "${PBS_ARRAY_INDEX:?Requires array 0..87}"
+[[ "$PBS_ARRAY_INDEX" =~ ^[0-9]+$ ]] || exit 2
+(( PBS_ARRAY_INDEX >= 0 && PBS_ARRAY_INDEX < 88 )) || exit 2
+slot=$((PBS_ARRAY_INDEX/8))
+shard=$((PBS_ARRAY_INDEX%8))
+zwm_sweep_slot_to_layer "$slot"
+GRAM="$C_SWEEP/layer_$ZWM_LAYER_PAD/gram"
+TRACK="$C_SWEEP/layer_$ZWM_LAYER_PAD/tracked"
+GRAM_HOST="$SWEEP/layer_$ZWM_LAYER_PAD/gram"
+TRACK_HOST="$SWEEP/layer_$ZWM_LAYER_PAD/tracked"
+: "${SCRATCHDIR:?Requires 10gb local scratch}"
+test -f "$TRACK_HOST/tracked_protocol.json" || { echo 'Run tracked prepare first' >&2; exit 3; }
+zwm_sweep_check_validation "$GRAM_HOST/exact/validation.json"
+# Stage once per worker: avoid random-row network reads for 584 sub-Grams.
+LOCAL_GRAM="$SCRATCHDIR/zwm_train_gram.npy"
+cp "$GRAM_HOST/exact/gram_train.npy" "$LOCAL_GRAM"
+[[ "$(stat -c%s "$GRAM_HOST/exact/gram_train.npy")" == "$(stat -c%s "$LOCAL_GRAM")" ]] || exit 3
+zwm_sweep_gpu_preflight
+singularity exec --nv \
+  --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
+  --bind "$SCRATCHDIR:/mnt/zwm_scratch" \
+  --pwd /project "$SIF" "$PY" \
+  -m transformer_model.benchmark_spatial_tracked \
+  --phase fit --config /project/configs/tvsd_zwm_paper_v1.yaml \
+  --gram-root "$GRAM" --output "$TRACK" --shard-index "$shard" \
+  --local-train-gram /mnt/zwm_scratch/zwm_train_gram.npy
+echo "FINISH $(date -Is) layer=$ZWM_LAYER shard=$shard"

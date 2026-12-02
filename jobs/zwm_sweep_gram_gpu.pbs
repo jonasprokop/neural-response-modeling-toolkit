@@ -1,0 +1,35 @@
+#!/bin/bash
+#PBS -N zwm_sweep_gram
+#PBS -q gpu
+#PBS -l select=1:ncpus=4:mem=16gb:ngpus=1:gpu_mem=16gb:scratch_local=5gb
+#PBS -l walltime=48:00:00
+# Submit qsub -J '0-10%2' ... after extraction is complete.
+set -euo pipefail
+source /storage/brno2/home/jonas_prokop/visual_models/code/papala_tsvd_trainer/jobs/zwm_sweep_common.sh
+zwm_sweep_logs gram
+zwm_sweep_env
+: "${PBS_ARRAY_INDEX:?Requires 11-layer array 0..10}"
+zwm_sweep_slot_to_layer "$PBS_ARRAY_INDEX"
+SRC="$C_SWEEP/layer_$ZWM_LAYER_PAD/source"
+GRAM="$C_SWEEP/layer_$ZWM_LAYER_PAD/gram"
+SRC_HOST="$SWEEP/layer_$ZWM_LAYER_PAD/source"
+
+echo "Layer $ZWM_LAYER: streaming Gram from $SRC"
+python3 - "$SRC_HOST" <<'PY'
+import json, pathlib, sys
+root=pathlib.Path(sys.argv[1]); p=json.loads((root/'protocol.json').read_text())
+n=len(p['train_ids'])+len(p['test_ids']); sz=int(p['chunk_size'])
+missing=[i for i in range(0,n,sz) if not (root/'spatial_chunks'/f'{i:07d}.npz').is_file()]
+if missing:
+    raise SystemExit(f'Extraction incomplete: {len(missing)} chunks missing, first {missing[:5]}')
+print(f'Extraction manifest complete: {(n+sz-1)//sz} chunks',flush=True)
+PY
+zwm_sweep_gpu_preflight
+zwm_sweep_exec_gpu -m transformer_model.benchmark_spatial_streamed \
+  --mode gram --source "$SRC" --output "$GRAM" \
+  --panel-rows 3000 --batch-rows 128 --feature-tile 4096
+zwm_sweep_exec_cpu -m transformer_model.benchmark_spatial_streamed \
+  --mode validate --source "$SRC" --output "$GRAM" \
+  --sample-rows 300 --device cpu
+zwm_sweep_check_validation "$SWEEP/layer_$ZWM_LAYER_PAD/gram/exact/validation.json"
+echo "FINISH $(date -Is) layer=$ZWM_LAYER"
