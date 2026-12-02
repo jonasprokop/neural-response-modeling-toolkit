@@ -137,8 +137,46 @@ def init(root, *, config, bbscore_root, mua_root, base_source,
           f'{len(base["train_ids"])+len(base["test_ids"])} stimuli', flush=True)
 
 
+def _equivalence_proof(root, frozen, *, shard_index):
+    """Verify a persisted exact bank-vs-single-hook result for shard's first chunk."""
+    reference = json.loads((Path(frozen['base_source'])/'protocol.json').read_text())
+    entries = list(_chunk_spec(reference))
+    if shard_index >= len(entries):
+        raise ValueError('More shards than feature chunks')
+    start, ids = entries[shard_index]
+    path = Path(root)/'bank_layer3_equivalence'/f'shard_{shard_index}.json'
+    expected = dict(schema='zwm-bank-single-hook-bitwise-v1',
+                    layer_index=BASE_LAYER, layer=LAYERS[BASE_LAYER],
+                    shard_index=shard_index, chunk_start=start,
+                    n_images=len(ids),
+                    source_protocol_sha256=frozen['base_protocol_sha256'],
+                    source_chunk_sha256=sha256_file(str(
+                        Path(frozen['base_source'])/'spatial_chunks'/f'{start:07d}.npz')))
+    if path.exists():
+        if json.loads(path.read_text()) != expected:
+            raise ValueError(f'Stale or invalid layer-3 equivalence proof: {path}')
+        return True, path, expected
+    return False, path, expected
+
+
+def verify_equivalence(root):
+    """Mandatory for Gram construction and later novel-image inference."""
+    frozen = _frozen(root)
+    for shard in range(frozen['extract_shards']):
+        exists, path, _ = _equivalence_proof(root, frozen, shard_index=shard)
+        if not exists:
+            raise FileNotFoundError(f'Layer-3 bank/single-hook equivalence missing: {path}')
+    print(f'Layer-3 BANK equivalence verified for {frozen["extract_shards"]} shards',
+          flush=True)
+
+
 def extract(root, *, shard_index):
-    """Capture 11 missing layers in one ZWM forward per stimulus."""
+    """Capture 11 missing layers in one ZWM forward per stimulus.
+
+    Also audit the FIRST chunk assigned to EACH shard against the immutable
+    original ZWMFeatures layer-3 chunk, bit-for-bit. The 12-layer bank uses
+    the very same upstream preprocessing/single_image_forward as training.
+    """
     from .backbones import ZWMLayerBank
 
     root = Path(root).resolve()
@@ -157,10 +195,17 @@ def extract(root, *, shard_index):
     bc = reference['source_config']['model']['backbone']
     image_root = Path(reference['source_config']['data']['image_root'])
     model = None
+    bank_indices = tuple(range(len(LAYERS)))
     try:
         for chunk_number, (start, ids) in enumerate(_chunk_spec(reference)):
             if chunk_number % shards != shard_index:
                 continue
+            first_chunk = (chunk_number == shard_index)
+            needs_audit = False
+            if first_chunk:
+                proved, proof_path, expected_proof = _equivalence_proof(
+                    root, frozen, shard_index=shard_index)
+                needs_audit = not proved
             missing = []
             for layer in SWEEP_LAYERS:
                 dest = sources[layer] / 'spatial_chunks' / f'{start:07d}.npz'
@@ -168,28 +213,44 @@ def extract(root, *, shard_index):
                     _read_chunk(dest, ids, reference['width'])
                 else:
                     missing.append(layer)
-            if not missing:
+            if not missing and not needs_audit:
                 continue
             if model is None:
+                # Include original layer 3 in the same forward, never refit it.
                 model = ZWMLayerBank(
                     bc['model_ref'], repo_root=bc['repo_root'],
-                    layers=[LAYERS[i] for i in SWEEP_LAYERS], pooling='flatten')
-            # Keep memory bounded by a single 16-image chunk per layer.
+                    layers=[LAYERS[i] for i in bank_indices], pooling='flatten')
             arrays = {layer: np.empty((len(ids), reference['width']),
                                       dtype=np.float32) for layer in missing}
+            audited = (np.empty((len(ids), reference['width']),
+                                dtype=np.float32) if needs_audit else None)
             for row, stim in enumerate(ids):
                 path = _safe_image(image_root, reference['images'][stim][0])
                 with Image.open(path) as image:
                     values = model.extract(image.convert('RGB'))
-                if len(values) != len(SWEEP_LAYERS):
+                if len(values) != len(bank_indices):
                     raise ValueError('Layer bank returned an incorrect layer count')
-                for layer, value in zip(SWEEP_LAYERS, values):
-                    if layer not in arrays:
+                for layer, value in zip(bank_indices, values):
+                    if layer not in arrays and not (needs_audit and layer == BASE_LAYER):
                         continue
                     arr = np.asarray(value, dtype=np.float32)
                     if arr.shape != (1, reference['width']) or not np.isfinite(arr).all():
                         raise ValueError(f'Invalid spatial activation: layer {layer}, stimulus {stim}')
-                    arrays[layer][row] = arr[0]
+                    if layer == BASE_LAYER:
+                        audited[row] = arr[0]
+                    else:
+                        arrays[layer][row] = arr[0]
+            if needs_audit:
+                original_chunk = Path(frozen['base_source'])/'spatial_chunks'/f'{start:07d}.npz'
+                original = _read_chunk(original_chunk, ids, reference['width'])
+                if not np.array_equal(audited, original):
+                    difference = np.max(np.abs(audited.astype(np.float64) - original))
+                    raise ValueError(f'Layer-3 ZWMLayerBank/ZWMFeatures MISMATCH on '
+                                     f'shard {shard_index}, chunk {start}: max_abs={difference}; '
+                                     'ABORT extraction; do not compare mixed feature pipelines')
+                _atomic_json(proof_path, expected_proof)
+                print(f'BITWISE LAYER-3 EQUIVALENCE PASS shard={shard_index} '
+                      f'chunk={start} rows={len(ids)}', flush=True)
             for layer in missing:
                 dest = sources[layer] / 'spatial_chunks' / f'{start:07d}.npz'
                 _atomic_npz(dest, stimulus_ids=np.asarray(ids),
@@ -227,6 +288,7 @@ def status(root):
         mua = gram / 'exact' / 'summary.json'
         readout = gram / 'exact' / 'readout.npz'
         tracked_summary = tracked / 'summary.json'
+        primal_manifest = root / 'primal_readouts' / f'layer_{layer:02d}' / 'export_manifest.json'
         result.append(dict(layer_index=layer, layer=LAYERS[layer],
                            extraction_chunks=len(found & required),
                            required_chunks=len(required),
@@ -235,7 +297,8 @@ def status(root):
                            mua_fitted=mua.is_file(),
                            mua_readout_saved=readout.is_file(),
                            tracked_prepared=(tracked/'tracked_protocol.json').is_file(),
-                           tracked_fitted=tracked_summary.is_file()))
+                           tracked_fitted=tracked_summary.is_file(),
+                           primal_export_verified=primal_manifest.is_file()))
     print(json.dumps(dict(schema=SCHEMA, layers=result), indent=2), flush=True)
     return result
 
@@ -251,6 +314,13 @@ def report(root):
         mua_file = gram / 'exact' / 'summary.json'
         readout_file = gram / 'exact' / 'readout.npz'
         track_file = tracked / 'summary.json'
+        primal_file = root / 'primal_readouts' / f'layer_{layer:02d}' / 'export_manifest.json'
+        if not primal_file.is_file():
+            raise FileNotFoundError(f'Layer {layer}: 16GB primal export/verification missing')
+        primal = json.loads(primal_file.read_text())
+        if (primal.get('schema') != 'zwm-16g-primal-full-token-v1'
+                or primal.get('layer') != layer or not primal.get('fp64_pass')):
+            raise ValueError(f'Layer {layer}: primal not validated')
         if not (mua_file.is_file() and readout_file.is_file()
                 and track_file.is_file()):
             raise FileNotFoundError(f'Layer {layer}: MUA readout or MUA/tracked summary missing')
@@ -271,6 +341,7 @@ def report(root):
                 or track.get('n_neurons') != 1173):
             raise ValueError(f'Layer {layer} has mismatching score cohort/provenance')
         records.append(dict(layer_index=layer,layer=LAYERS[layer],
+                            primal_fp32_accepted=bool(primal.get('fp32_pass')),
                             mua_bbscore_median=float(mua['original_bbscore_median']),
                             mua_raw_pearson_median=float(mua['raw_pearson_median']),
                             tracked_noise_corrected_median=track['noise_corrected']['median'],
@@ -297,7 +368,7 @@ def report(root):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--phase',required=True,
-                    choices=('init','extract','status','report'))
+                    choices=('init','extract','verify-equivalence','status','report'))
     ap.add_argument('--root',required=True,help='Sweep root within Singularity')
     ap.add_argument('--config',help='Frozen original MUA config (init only)')
     ap.add_argument('--bbscore-root',help='Pinned BBScore checkout (init only)')
@@ -320,6 +391,8 @@ def main(argv=None):
              shards=args.shards)
     elif args.phase == 'extract':
         extract(args.root,shard_index=args.shard_index)
+    elif args.phase == 'verify-equivalence':
+        verify_equivalence(args.root)
     elif args.phase == 'status':
         status(args.root)
     else:

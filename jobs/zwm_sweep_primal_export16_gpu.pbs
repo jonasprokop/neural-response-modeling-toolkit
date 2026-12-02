@@ -1,0 +1,19 @@
+#!/bin/bash
+#PBS -N zwm_primal16_export
+#PBS -q gpu
+#PBS -l select=1:ncpus=4:mem=24gb:ngpus=1:gpu_mem=16gb:scratch_local=5gb
+#PBS -l walltime=48:00:00
+# Submit qsub -J '0-11%2' ... ONLY after all MUA and tracked reports finish.
+# Each task reads a layer's immutable FP32 train features and dual checkpoints;
+# output by 768-channel blocks, no complete FP64 W on GPU.
+set -euo pipefail
+source /storage/brno2/home/jonas_prokop/visual_models/code/papala_tsvd_trainer/jobs/zwm_sweep_common.sh
+zwm_sweep_logs primal_export
+zwm_sweep_env
+: "${PBS_ARRAY_INDEX:?Requires array 0..11}"
+[[ "$PBS_ARRAY_INDEX" =~ ^([0-9]|10|11)$ ]] || exit 2
+zwm_sweep_gpu_preflight
+zwm_sweep_exec_gpu -m transformer_model.benchmark_spatial_primal \
+  --phase export --root "$C_SWEEP" --layer-index "$PBS_ARRAY_INDEX" \
+  --output-block 768 --batch-rows 256
+echo "FINISH $(date -Is) layer=$PBS_ARRAY_INDEX"

@@ -1,0 +1,25 @@
+#!/bin/bash
+#PBS -N zwm_primal16_infer
+#PBS -q gpu
+#PBS -l select=1:ncpus=4:mem=24gb:ngpus=1:gpu_mem=16gb:scratch_local=5gb
+#PBS -l walltime=24:00:00
+# qsub -v ZWM_INFER_LAYER=<0-11>,ZWM_INFER_LIST=/mnt/tvsd/data/.../images.txt,ZWM_INFER_OUTPUT=/mnt/tvsd/results/.../novel.npz SCRIPT
+# Image paths in the list are resolved INSIDE the Singularity container.
+set -euo pipefail
+source /storage/brno2/home/jonas_prokop/visual_models/code/papala_tsvd_trainer/jobs/zwm_sweep_common.sh
+zwm_sweep_logs primal_infer
+zwm_sweep_env
+: "${ZWM_INFER_LAYER:?Set layer 0..11}"
+: "${ZWM_INFER_LIST:?Set an existing newline-separated image list path inside container}"
+: "${ZWM_INFER_OUTPUT:?Set NPZ output path inside container}"
+[[ "$ZWM_INFER_LAYER" =~ ^([0-9]|10|11)$ ]] || exit 2
+zwm_sweep_gpu_preflight
+# The original ZWM predictor resolves its checkpoint relative to ZWM CWD.
+singularity exec --nv \
+  --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
+  --pwd /mnt/tvsd/code/ZWM "$SIF" "$PY" \
+  -m transformer_model.benchmark_spatial_primal \
+  --phase infer --root "$C_SWEEP" --layer-index "$ZWM_INFER_LAYER" \
+  --image-list "$ZWM_INFER_LIST" --output "$ZWM_INFER_OUTPUT" \
+  --precision auto --image-batch 64 --infer-block 256
+echo "FINISH $(date -Is) layer=$ZWM_INFER_LAYER output=$ZWM_INFER_OUTPUT"

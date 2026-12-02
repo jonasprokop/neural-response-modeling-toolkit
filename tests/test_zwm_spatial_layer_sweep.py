@@ -56,6 +56,11 @@ class SweepTests(unittest.TestCase):
                       model_ref='fake',repo_root='/fake')),
                       data=dict(image_root=str(image_root))))
         _atomic_json(base_source/'protocol.json',base)
+        (base_source/'spatial_chunks').mkdir()
+        for start, names in ((0,ids[:2]),(2,ids[2:])):
+            _atomic_npz(base_source/'spatial_chunks'/f'{start:07d}.npz',
+                        stimulus_ids=np.asarray(names),
+                        features=np.full((len(names),8),3.,dtype=np.float32))
         frozen=dict(schema=sw.SCHEMA,root=str(root.resolve()),
                     layers=list(sw.LAYERS),active_layers=list(sw.SWEEP_LAYERS),
                     extract_shards=2,base_source=str(base_source),
@@ -95,12 +100,15 @@ class SweepTests(unittest.TestCase):
                 src,_,_=sw.layer_dirs(root,layer,frozen)
                 with np.load(src/'spatial_chunks'/'0000000.npz') as data:
                     np.testing.assert_array_equal(data['stimulus_ids'],['a','b'])
-                    np.testing.assert_array_equal(data['features'],np.full((2,8),i))
+                    np.testing.assert_array_equal(data['features'],np.full((2,8),layer))
             status=sw.status(root)
             self.assertEqual(len(status),12)
             self.assertEqual(status[0]['extraction_chunks'],2)
-            # Existing layer-3 products were never written by extraction.
-            self.assertFalse((Path(frozen['base_source'])/'spatial_chunks').exists())
+            # Original layer-3 source is bitwise preserved; each shard is audited.
+            original=Path(frozen['base_source'])/'spatial_chunks'/'0000000.npz'
+            with np.load(original) as data:
+                np.testing.assert_array_equal(data['features'],np.full((2,8),3))
+            sw.verify_equivalence(root)
 
     def test_corrupt_chunk_rejected_not_silently_overwritten(self):
         with TemporaryDirectory() as temp:
@@ -112,6 +120,23 @@ class SweepTests(unittest.TestCase):
                         features=np.zeros((2,8),dtype=np.float32))
             with self.assertRaises(ValueError):
                 sw.extract(root,shard_index=0)
+
+    def test_bank_single_layer_mismatch_hard_fails(self):
+        with TemporaryDirectory() as temp:
+            root,frozen=self.make_tree(temp)
+            class WrongBank:
+                def __init__(self,*args,**kwargs):
+                    self.layers=kwargs['layers']
+                def extract(self,image):
+                    return [np.full((1,8),i+0.01,dtype=np.float32)
+                            for i in range(len(self.layers))]
+                def close(self):
+                    pass
+            with mock.patch('transformer_model.backbones.ZWMLayerBank',WrongBank):
+                with self.assertRaisesRegex(ValueError,'MISMATCH'):
+                    sw.extract(root,shard_index=0)
+            with self.assertRaises(FileNotFoundError):
+                sw.verify_equivalence(root)
 
     def test_protocol_mismatch_rejected(self):
         with TemporaryDirectory() as temp:

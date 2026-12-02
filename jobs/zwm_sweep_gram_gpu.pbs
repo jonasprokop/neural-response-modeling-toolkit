@@ -24,6 +24,8 @@ if missing:
     raise SystemExit(f'Extraction incomplete: {len(missing)} chunks missing, first {missing[:5]}')
 print(f'Extraction manifest complete: {(n+sz-1)//sz} chunks',flush=True)
 PY
+zwm_sweep_exec_cpu -m transformer_model.benchmark_spatial_layer_sweep \
+  --phase verify-equivalence --root "$C_SWEEP"
 zwm_sweep_gpu_preflight
 zwm_sweep_exec_gpu -m transformer_model.benchmark_spatial_streamed \
   --mode gram --source "$SRC" --output "$GRAM" \

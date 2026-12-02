@@ -80,9 +80,11 @@ Re-running `init` with identical arguments is safe.
 qsub -J '0-3%2' "$CODE/jobs/zwm_sweep_extract_gpu.pbs"
 ```
 
-Four independent, resumable extraction shards. This intentionally skips layer
-3; it hooks the other 11 ZWM blocks in one upstream `single_image_forward()`
-per RGB image. Every `.npz` chunk is atomically written as validated FP32
+Four independent, resumable extraction shards. This intentionally skips writing layer-3 features but includes its hook
+during the mandatory first-chunk **bitwise equivalence audit** in each shard:
+`ZWMLayerBank` layer 3 must equal the original `ZWMFeatures` layer-3
+activations exactly, or extraction stops. All 12 blocks run in one upstream
+`single_image_forward()` per RGB image. Every `.npz` chunk is atomically written as validated FP32
 features. A rerun verifies existing chunks before skipping them. Run extraction
 in ZWM repo's working directory; the PBS script handles that.
 
@@ -97,8 +99,9 @@ qsub -J '0-10%2' "$CODE/jobs/zwm_sweep_gram_gpu.pbs"
 Array slot `0..10` maps to layer index `[0,1,2,4,5,6,7,8,9,10,11]`.
 Requests 16 GiB GPU VRAM, panel_rows=3000, FP64 tiled accumulation. Each
 layer produces a train+test Gram, panel checkpoints, and `validation.json`.
-Each subjob validates **>=300 rows** and all four relative-error diagnostics
-at <=1e-10. Do not run MUA/tracked fits for unvalidated layers.
+Each subjob first requires all four layer-3 hook-equivalence proofs, then
+validates **>=300 rows** and all four relative-error diagnostics at <=1e-10.
+Do not run MUA/tracked fits for unvalidated layers.
 
 ## 3a. MUA fit + dual readout for all 12 layers
 
@@ -118,8 +121,13 @@ old scores. The MUA jobs request **32 GB GPU VRAM**, avoiding the observed
 
 The `readout.npz` is the actual full-data ridge readout: FP64 dual matrix
 `[22248, 1024]`, per-channel alpha, intercept and frozen train stimulus IDs.
-To predict novel stimuli, construct a cross-Gram using the saved training
-mean `gram/exact/parts/train_mean.npy` and frozen same-layer train features.
+These dual coefficients are retained for audit only; efficient novel-stimulus
+inference uses the mandatory **primal export in step 4**. Never stream the
+65 GiB training features on every novel inference batch. Before novel
+inference, the first 16 stored training images are re-extracted **on the
+actual inference GPU**; maximum feature drift is reported and the induced
+readout-prediction drift must be <=1e-3 of saved held-out prediction SD
+for every MUA channel and tracked neuron. A failing audit aborts inference.
 
 ## 3b. Prepare and fit all tracked mask groups on each layer
 
@@ -154,7 +162,64 @@ without changing the original layer-3 tracked output. If layer 3's existing
 tracked array is finished but its `summary.json` is missing, complete that
 original `benchmark_spatial_tracked --phase report` separately.
 
-## 4. Check status and summarize
+## 4. Export verified primal readouts for both MUA and tracked targets
+
+**Only after BOTH MUA fit and tracked report are finished for every layer:**
+
+```bash
+qsub -J '0-11%2' "$CODE/jobs/zwm_sweep_primal_export16_gpu.pbs"
+```
+
+This also exports **existing layer 3** (array index 3). The exporter requests
+**16 GB minimum GPU VRAM**, 24 GB CPU RAM, and processes 768 output columns
+at a time in FP64 (256 feature rows per GEMM update). Final centering and
+intercept calculations process only 64 output rows at a time; the exporter
+never materializes the full 768-by-786,432 group-mean tensor on GPU.
+For every layer it loads the original 1,024 MUA duals and
+584 tracked group checkpoints (1,173 neurons), computes the group means, and
+streams frozen FP32 training features into a single primal model:
+
+- `primal_readouts/layer_XX/weights_fp64.npy`: `[2197,786432]`, verified
+  FP64 reference, output-major contiguous, approximately 12.9 GiB.
+- `primal_readouts/layer_XX/weights_fp32.npy`: same shape, approximately
+  6.4 GiB, optional accelerated inference copy.
+- `intercepts_fp64.npy`, `intercepts_fp32.npy`, `validation.json` and
+  `export_manifest.json`. Work is resumed by output-column checkpoint.
+
+The exporter **requires** FP64 predictions to match the 100 held-out test
+images' original MUA and tracked dual predictions with max error normalized
+by prediction SD <=1e-10. FP32 weights are accepted for automatic inference
+only if their separately measured maximum SD-relative test error <=1e-3.
+Otherwise inference automatically uses FP64 output-slab streaming, also on a
+16-GB GPU. The chosen weights are loaded **once into 24 GB host RAM** before
+inference; no repeated 13-GiB NFS reads per image batch. The FP64 weight
+checkpoint remains the reference, with per-output errors and ridge alphas
+recorded in `validation.json` without relaxing the original FP64 gate.
+Duals, Gram and source features are retained until manually approved cleanup. No 8-GB GPU variant is supported.
+
+## 5. Novel-stimulus inference on a 16-GB GPU
+
+Make a UTF-8 file with a list of the new RGB images, one absolute **Singularity**
+path per line, e.g. `/mnt/tvsd/data/stimuli/classical_0001.png`. The original
+ZWM `single_image_forward` and exactly the frozen layer hook are used for
+inference; the same `ZWMLayerBank` vs single-hook equivalence proofs are
+required. The default `auto` mode preloads the ~6.4 GiB FP32 readout on GPU
+if the ZWM backbone leaves at least 3 GiB spare headroom. Otherwise it
+streams the primal readout by output slabs. FP64-reference mode also streams
+weights in slabs, never loading the ~13 GiB array alongside the backbone.
+Novel images are evaluated in batches of 64 features to amortize weight I/O.
+
+```bash
+JOB=$(qsub -v 'ZWM_INFER_LAYER=3,ZWM_INFER_LIST=/mnt/tvsd/data/stimuli/classical_images.txt,ZWM_INFER_OUTPUT=/mnt/tvsd/results/zwm_classical/layer3.npz' \
+  "$CODE/jobs/zwm_primal_infer16_gpu.pbs")
+echo "$JOB"
+```
+
+Those are **example** paths: replace them with actual existing files. The
+output `.npz` contains `prediction_mua` `[N,1024]` and
+`prediction_tracked` `[N,1173]`, ordered by image-list rows. No retraining.
+
+## 6. Check status and summarize
 
 ```bash
 singularity exec --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
@@ -162,7 +227,7 @@ singularity exec --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
   -m transformer_model.benchmark_spatial_layer_sweep \
   --phase status --root /mnt/tvsd/results/zwm_fulltoken_12layer_v1
 
-# Only after all 12 MUA and tracked summaries are present:
+# Only after all 12 MUA + tracked fits AND primal exports are verified:
 singularity exec --bind "$CODE:/project" --bind "$ROOT:/mnt/tvsd" \
   --pwd /project "$SIF" "$PY" \
   -m transformer_model.benchmark_spatial_layer_sweep \
