@@ -1,0 +1,64 @@
+#!/bin/bash
+#PBS -N mua_rescore_v2
+#PBS -l select=1:ncpus=2:mem=8gb:scratch_local=1gb
+#PBS -l walltime=04:00:00
+
+# Read-only CPU scoring: no model inference, training, or GPU required.
+# Outputs are versioned and never overwrite earlier results.
+set -Eeuo pipefail
+ROOT=$(realpath /storage/brno2/home/jonas_prokop/visual_models)
+CODE="$ROOT/code/papala_tsvd_trainer"
+PY="$ROOT/envs/zwm-py310/bin/python"
+export PYTHONPATH="$CODE${PYTHONPATH:+:$PYTHONPATH}"
+RUN=7a703dcc-8b6d-43f1-83c4-d98747a7e90a
+OUT="$ROOT/results/mua_original_bbscore_rescore_v2"
+SINZ="$ROOT/results/sinz_mua_v1/runs/$RUN/evaluation_recheck/predictions.npz"
+ZWM="$ROOT/results/zwm_v1_paper_mua_spatial_exact_mem16/exact/predictions.npz"
+PREPARED="$ROOT/data/tvsd_papale_mua_v1/model_dataset"
+mkdir -p "$ROOT/logs" "$OUT"
+exec > "$ROOT/logs/mua_rescore_original.${PBS_JOBID}.log" 2>&1
+trap 'echo "EXIT $(date -Is) code=$?"' EXIT
+
+echo "START $(date -Is) host=$(hostname)"
+for path in "$SINZ" "$ZWM" "$PREPARED/neuron_index.csv"; do
+  test -s "$path" || { echo "Missing input: $path"; exit 2; }
+done
+
+# First verify that the two archives contain the same original MUA targets.
+if [[ ! -s "$OUT/paired_audit/summary.json" ]]; then
+  "$PY" "$CODE/evaluation/audit_sinz_zwm_mua_bbscore.py" \
+    --sinz "$SINZ" --zwm "$ZWM" \
+    --bbscore-root "$ROOT/code/bbscore_public" \
+    --output "$OUT/paired_audit"
+fi
+
+for name in sinz zwm_l3; do
+  if [[ "$name" == sinz ]]; then SOURCE="$SINZ"; else SOURCE="$ZWM"; fi
+  dest="$OUT/${name}_scores.npz"
+  # Refuse an incomplete previous run instead of claiming it's been scored.
+  if [[ -s "$dest" && -s "${dest%.npz}.json" ]]; then
+    echo "ALREADY SCORED: $dest"
+    continue
+  fi
+  if [[ -e "$dest" || -e "${dest%.npz}.json" ]]; then
+    echo "Incomplete previous scoring artifacts: $dest; inspect manually"; exit 3
+  fi
+  "$PY" -m evaluation.compare_evaluations \
+    --predictions "$SOURCE" \
+    --output "$dest" \
+    --bbscore-protocol original_mua \
+    --seed 42 --splits 50 \
+    --measured-reliability --prepared-root "$PREPARED"
+done
+
+"$PY" - "$OUT" <<'PY'
+import json, sys
+from pathlib import Path
+out=Path(sys.argv[1])
+for model in ('sinz','zwm_l3'):
+    data=json.loads((out/f'{model}_scores.json').read_text())
+    print(model, 'SINZ',data['sinz_corr_to_average'],
+          'FEVE',data['cadena2024_formula_match'],
+          'BBScore',data['bbscore_zwm'],flush=True)
+PY
+printf 'FINISH %s\n' "$(date -Is)"

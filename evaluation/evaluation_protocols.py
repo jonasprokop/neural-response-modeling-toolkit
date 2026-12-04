@@ -104,6 +104,7 @@ BALANCED_IMAGE_FRACTION = 0.8
 BALANCED_DRAWS = 10
 # Meaningless without a model; NaN when score_protocols(prediction=None, ...).
 PREDICTION_KEYS = ('cadena_corr_to_average', 'cadena_feve', 'raw_repeated_pearson',
+                   'sinz_corr_to_average',
                    'pearson_noise_corrected', 'bbscore_transformed_pearson',
                    'bbscore_noise_corrected')
 
@@ -117,13 +118,14 @@ METRIC_LEVELS = {
     'cadena_feve': 'formula_match if cadena_formula_applicable else adapted',
     'cadena_explainable_fraction': 'formula_match if cadena_formula_applicable else adapted',
     'raw_repeated_pearson': 'formula_match',
+    'sinz_corr_to_average': 'formula_match; Sinz undefined per-neuron Pearson set to zero',
     'split_half_sb_reliability': 'adapted',
     'split_half_sb_by_split': 'adapted; retains per-split values for Brain-Score aggregation',
     'pearson_noise_corrected': 'adapted',
     'bbscore_transformed_pearson': 'formula_match',
-    'bbscore_noise_corrected': 'adapted',
-    'bbscore_split_half_sb_reliability': 'adapted; BBScore undefined-half convention',
-    'bbscore_clipped_ceiling': 'adapted; BBScore floor of 1e-6',
+    'bbscore_noise_corrected': 'same BBScore equation; repeat-sampling metadata distinguishes dense/ragged',
+    'bbscore_split_half_sb_reliability': 'same split-half Spearman-Brown equation; ragged resampling where required',
+    'bbscore_clipped_ceiling': 'BBScore floor of 1e-6 on both populations',
     'single_trial_pairwise_reliability_estimate': 'adapted',
     'papale_oracle_adapted': 'adapted',
     'papale_reliab_balanced_adapted': 'adapted',
@@ -181,6 +183,84 @@ def bbscore_pearson_scorer(y_true, y_pred, eps=1e-8):
 def bbscore_clip_ceiling(value):
     """BBScore metrics/base.py BaseMetric.__init__: floor at positive 1e-6."""
     return float(max(value, 1e-6))
+
+
+def bbscore_ragged_split_half(trials_per_image, *, splits=50, seed=42,
+                              neuron_id=0, repetition_keys=None,
+                              return_scheme=False):
+    """Split-half Spearman-Brown reliability, aligned only with explicit keys.
+
+    `repetition_keys` is one sequence of aligned acquisition/repetition keys per
+    image, e.g. repeat_index or (session, session-local repeat index). We sort
+    each image by these keys, then use an upstream-style shared permutation
+    ONLY if every image has the same ordered key sequence. Row order is never
+    interpreted as a repetition identity.
+
+    If keys are missing or inconsistent, trials are independently permuted per
+    image. Canonicalizing unkeyed values by sorting changes neither the
+    permutation distribution nor the estimator, but keeps finite-MC results
+    invariant to an arbitrary row permutation. The per-image branch with odd
+    counts uses unequal halves (floor(n/2), ceil(n/2)); Spearman-Brown then is
+    only an approximation because its standard derivation assumes equal halves.
+    """
+    vals = [np.asarray(v, dtype=np.float64).ravel() for v in trials_per_image]
+    if len(vals) < 2 or any(len(v) < 2 or not np.isfinite(v).all() for v in vals):
+        return (np.nan, 'unavailable') if return_scheme else np.nan
+    if splits < 1:
+        raise ValueError('splits must be positive')
+    counts = [len(v) for v in vals]
+    aligned = False
+    if repetition_keys is not None:
+        if len(repetition_keys) != len(vals):
+            raise ValueError('repetition_keys must have one sequence per image')
+        keys = []
+        ordered = []
+        for v, sequence in zip(vals, repetition_keys):
+            if len(sequence) != len(v):
+                raise ValueError('repetition key length disagrees with observed trials')
+            # Canonical, sortable string representations: tuple keys are accepted
+            # for (session, within-session repetition index).
+            encoded = [str(x) if not isinstance(x, tuple)
+                       else '\x1f'.join(map(str, x)) for x in sequence]
+            if len(set(encoded)) != len(encoded):
+                raise ValueError('Duplicate repetition keys within one image')
+            order = sorted(range(len(v)), key=lambda i: encoded[i])
+            keys.append(tuple(encoded[i] for i in order))
+            ordered.append(v[order])
+        vals = ordered
+        aligned = len(set(counts)) == 1 and all(k == keys[0] for k in keys[1:])
+    else:
+        # No trial identity: use independent per-image splits, regardless of
+        # balanced counts. Canonical order makes scoring row-shuffle invariant.
+        vals = [np.sort(v) for v in vals]
+    state = (int(seed) ^ (neuron_seed(neuron_id) & 0xffffffff)) & 0xffffffff
+    rng = np.random.RandomState(state)
+    data = np.stack(vals, axis=1) if aligned else None
+    scores = np.empty(splits, dtype=np.float64)
+    for i in range(splits):
+        if aligned:
+            idx = rng.permutation(counts[0])
+            halfway = counts[0] // 2
+            first = data[idx[:halfway]].mean(axis=0)
+            second = data[idx[halfway:]].mean(axis=0)
+        else:
+            first = np.empty(len(vals), dtype=np.float64)
+            second = np.empty(len(vals), dtype=np.float64)
+            for j, v in enumerate(vals):
+                idx = rng.permutation(len(v))
+                halfway = len(v) // 2
+                first[j] = v[idx[:halfway]].mean()
+                second[j] = v[idx[halfway:]].mean()
+        corr = _corr(first, second)
+        if not np.isfinite(corr):
+            corr = 0.0  # original BBScore nan_to_num convention
+        with np.errstate(divide='ignore', invalid='ignore'):
+            scores[i] = 2. * np.float64(corr) / (1. + np.float64(corr))
+    scheme = ('shared_aligned' if aligned else
+              'per_image_unaligned' if repetition_keys is not None else
+              'per_image_no_keys')
+    value = float(scores.mean())
+    return (value, scheme) if return_scheme else value
 
 
 def _nanmean_or_nan(values):
@@ -292,7 +372,11 @@ def _pair_reliability(cells, rng, draws, kind):
 
 def score_protocols(prediction, response, mask, image_ids, *, splits=50,
                     seed=42, min_repeated_images=20, neuron_ids=None,
-                    sessions=None, balanced_order='random'):
+                    sessions=None, balanced_order='random',
+                    repeat_index=None, groups=None, bbscore_protocol='adapted',
+                    session_repeat_index=None):
+    if bbscore_protocol not in ('adapted', 'original_mua'):
+        raise ValueError(f'Unsupported BBScore protocol: {bbscore_protocol}')
     y = np.asarray(response, dtype=np.float64)
     reliability_only = prediction is None
     p = np.zeros_like(y) if reliability_only else np.asarray(prediction, dtype=np.float64)
@@ -311,10 +395,19 @@ def score_protocols(prediction, response, mask, image_ids, *, splits=50,
     sess = np.zeros(len(p), dtype=int) if sessions is None else np.asarray(sessions)
     if sess.shape != (len(p),):
         raise ValueError('sessions must have one entry per presentation')
+    if repeat_index is not None:
+        repeat_index = np.asarray(repeat_index)
+        if repeat_index.shape != (len(p),):
+            raise ValueError('repeat_index must have one entry per presentation')
+    if session_repeat_index is not None:
+        session_repeat_index = np.asarray(session_repeat_index)
+        if session_repeat_index.shape != (len(p),) or sessions is None:
+            raise ValueError('session_repeat_index needs a session and index per presentation')
+
     if not np.isfinite(y[m]).all():
         raise ValueError('Nonfinite observed responses')
     keys = ('cadena_corr_to_average', 'cadena_feve', 'cadena_explainable_fraction',
-            'raw_repeated_pearson', 'split_half_sb_reliability',
+            'sinz_corr_to_average', 'raw_repeated_pearson', 'split_half_sb_reliability',
             'pearson_noise_corrected', 'bbscore_transformed_pearson',
             'bbscore_noise_corrected', 'bbscore_split_half_sb_reliability',
             'bbscore_clipped_ceiling', 'single_trial_pairwise_reliability_estimate',
@@ -334,14 +427,15 @@ def score_protocols(prediction, response, mask, image_ids, *, splits=50,
         result[key] = np.zeros(width, dtype=int)
     result['cadena_formula_applicable'] = np.zeros(width, dtype=bool)
     result['neuron_id'] = np.asarray([str(v) for v in neuron_ids])
-    groups = [np.flatnonzero(ids == item) for item in np.unique(ids)]
+    result['bbscore_split_scheme'] = np.full(width, 'unavailable', dtype='<U32')
+    image_rows = [np.flatnonzero(ids == item) for item in np.unique(ids)]
     for n in range(width):
         rng = np.random.default_rng([seed, neuron_seed(neuron_ids[n])])
         valid = m[:, n] & np.isfinite(p[:, n])
         result['n_observations'][n] = valid.sum()
         result['n_sessions'][n] = len(np.unique(sess[valid]))
         image_predictions, image_responses = [], []
-        for rows in groups:
+        for rows in image_rows:
             selected = rows[valid[rows]]
             if len(selected):
                 image_predictions.append(float(p[selected, n].mean()))
@@ -349,9 +443,11 @@ def score_protocols(prediction, response, mask, image_ids, *, splits=50,
         result['n_cadena_images'][n] = len(image_predictions)
         result['cadena_corr_to_average'][n] = corr_neuralpredictors(
             np.asarray(image_predictions), np.asarray(image_responses))
+        result['sinz_corr_to_average'][n] = _corr(
+            np.asarray(image_predictions), np.asarray(image_responses))
         # FEV/FEVE on images with >=2 observations (NeuroVisFit assumes all are).
-        rep_rows = [rows[valid[rows]] for rows in groups if valid[rows].sum() >= 2]
-        result['cadena_formula_applicable'][n] = len(rep_rows) == len(groups)
+        rep_rows = [rows[valid[rows]] for rows in image_rows if valid[rows].sum() >= 2]
+        result['cadena_formula_applicable'][n] = len(rep_rows) == len(image_rows)
         noise = total = explainable = np.nan
         if rep_rows:
             values = np.concatenate([y[r, n] for r in rep_rows])
@@ -363,17 +459,19 @@ def score_protocols(prediction, response, mask, image_ids, *, splits=50,
                 result['cadena_explainable_fraction'][n] = explainable / total
                 result['cadena_feve'][n] = 1 - (np.mean((values - preds) ** 2) - noise) / explainable
         repeated = []
-        for rows in groups:
+        for rows in image_rows:
             selected = rows[valid[rows]]
             if len(selected) >= 2:
                 values, labels = y[selected, n], sess[selected]
                 cells = {s: values[labels == s] for s in np.unique(labels)}
-                repeated.append((values, float(p[selected, n].mean()), cells))
+                # Preserve observed row indices to recover explicit repetition
+                # identities independent of physical row order in the NPZ.
+                repeated.append((values, float(p[selected, n].mean()), cells, selected))
         result['n_repeated_images'][n] = len(repeated)
         if len(repeated) < min_repeated_images:
             continue
-        cells = [list(c.values()) for _, _, c in repeated]
-        cell_dicts = [c for _, _, c in repeated]
+        cells = [list(c.values()) for _, _, c, _ in repeated]
+        cell_dicts = [c for _, _, c, _ in repeated]
         result['single_trial_pairwise_reliability_estimate'][n] = _pair_reliability(
             cells, rng, splits, 'any')
         if sessions is not None:
@@ -388,7 +486,7 @@ def score_protocols(prediction, response, mask, image_ids, *, splits=50,
             # Session offset: mean of (trial - its image mean) per session, so
             # the image composition of a session does not masquerade as drift.
             resid, labels = [], []
-            for vals, _, c in repeated:
+            for vals, _, c, _ in repeated:
                 for label, v in c.items():
                     resid.append(v - vals.mean())
                     labels.append(np.full(len(v), label))
@@ -397,7 +495,7 @@ def score_protocols(prediction, response, mask, image_ids, *, splits=50,
             if len(offsets) >= 2 and explainable > 0:
                 result['session_offset_sd_over_signal_sd'][n] = float(
                     np.std(offsets, ddof=1) / np.sqrt(explainable))
-        rel_b, orc_b, k_b, n_b, se_b = papale_balanced([v for v, _, _ in repeated], rng,
+        rel_b, orc_b, k_b, n_b, se_b = papale_balanced([v for v, _, _, _ in repeated], rng,
                                                         order=balanced_order)
         result['papale_reliab_balanced_adapted_mc_se'][n] = se_b
         result['papale_reliab_balanced_adapted'][n] = rel_b
@@ -409,36 +507,47 @@ def score_protocols(prediction, response, mask, image_ids, *, splits=50,
         oracle = []
         for _ in range(splits):
             held, rest = [], []
-            for values, _, _ in repeated:
+            for values, _, _, _ in repeated:
                 k = rng.integers(len(values))
                 held.append(values[k])
                 rest.append((values.sum() - values[k]) / (len(values) - 1))
             oracle.append(_corr(np.asarray(held), np.asarray(rest)))
         result['papale_oracle_adapted'][n] = _nanmean_or_nan(oracle)
-        observed_mean = np.array([values.mean() for values, _, _ in repeated])
-        predicted_mean = np.array([pred for _, pred, _ in repeated])
+        observed_mean = np.array([values.mean() for values, _, _, _ in repeated])
+        predicted_mean = np.array([pred for _, pred, _, _ in repeated])
         r = _corr(predicted_mean, observed_mean)
         result['raw_repeated_pearson'][n] = r
         halves = []
-        bb_halves = []
         for _ in range(splits):
             first, second = [], []
-            for values, _, _ in repeated:
+            for values, _, _, _ in repeated:
                 shuffled = rng.permutation(values)
                 midpoint = len(values) // 2
                 first.append(shuffled[:midpoint].mean())
                 second.append(shuffled[midpoint:].mean())
             half_r = _corr(np.asarray(first), np.asarray(second))
             halves.append(2 * half_r / (1 + half_r) if np.isfinite(half_r) and half_r > -1 else np.nan)
-            # BBScore's data/utils.py sets undefined half-correlations to 0
-            # before Spearman-Brown correction (unlike scipy Pearson).
-            bb_r = np.float64(half_r) if np.isfinite(half_r) else np.float64(0)
-            with np.errstate(divide='ignore', invalid='ignore'):
-                bb_halves.append(float(np.divide(2 * bb_r, 1 + bb_r)))
         result['split_half_sb_by_split'][n] = halves[:n_brainscore_splits]
         reliability = float(np.mean(halves)) if np.isfinite(halves).all() else np.nan
         result['split_half_sb_reliability'][n] = reliability
-        bb_reliability = float(np.mean(bb_halves))
+        # Trial positions are not identities. Only use the upstream shared
+        # split when explicit repeat keys align across all observed images.
+        # Session alone does not establish within-session trial order.
+        keys = None
+        if session_repeat_index is not None:
+            keys = [list(zip(map(str, sess[rows]),
+                             map(str, session_repeat_index[rows])))
+                    for _, _, _, rows in repeated]
+        elif repeat_index is not None:
+            keys = ([list(zip(map(str, sess[rows]), map(str, repeat_index[rows])))
+                     for _, _, _, rows in repeated] if sessions is not None else
+                    [list(map(str, repeat_index[rows]))
+                     for _, _, _, rows in repeated])
+        bb_reliability, scheme = bbscore_ragged_split_half(
+            [values for values, _, _, _ in repeated], splits=splits,
+            seed=seed, neuron_id=neuron_ids[n], repetition_keys=keys,
+            return_scheme=True)
+        result['bbscore_split_scheme'][n] = scheme
         result['bbscore_split_half_sb_reliability'][n] = bb_reliability
         if not np.isnan(bb_reliability):
             ceiling = bbscore_clip_ceiling(bb_reliability)
@@ -450,6 +559,24 @@ def score_protocols(prediction, response, mask, image_ids, *, splits=50,
         if not (np.isfinite(r) and reliability > 1e-6):
             continue
         result['pearson_noise_corrected'][n] = r / np.sqrt(reliability)
+    if bbscore_protocol == 'original_mua':
+        if repeat_index is None or groups is None:
+            raise ValueError('Original MUA BBScore requires repeat_index and F/N groups')
+        # Import late: the exact-source BBScore numerator is implemented in
+        # this module, and the balanced adaptation imports it.
+        from .bbscore_original_mua import (dense_mua_from_presentations,
+                                            original_mua_bbscore)
+        dense_pred, dense_reps, dense_ids = dense_mua_from_presentations(
+            p, y, m, ids, repeat_index, groups, strict=True)
+        original = original_mua_bbscore(dense_pred, dense_reps, groups,
+                                       splits=splits, seed=seed)
+        for key, values in original.items():
+            result[key] = values
+        result['bbscore_split_scheme'][:] = 'shared_per_animal_dense'
+    result['bbscore_protocol'] = np.asarray(bbscore_protocol)
+    result['bbscore_resampling'] = np.asarray(
+        'shared_per_animal_dense' if bbscore_protocol == 'original_mua'
+        else 'per_neuron_shared_if_aligned_else_per_image')
     if reliability_only:
         for key in PREDICTION_KEYS:
             result[key][:] = np.nan

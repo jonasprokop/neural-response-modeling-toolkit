@@ -346,13 +346,30 @@ def _save_test_predictions(path, layer, test, prediction, neuron_ids):
                   response=test.responses, mask=test.mask, image_id=test.image_ids,
                   neuron_ids=neuron_ids, groups=groups,
                   session=test.rows.session.to_numpy(dtype=str))
+    # Persist a genuine repetition-order key for new tracked archives. Use the
+    # frozen presentation trial_index within each session, not arbitrary NPZ
+    # row order. No inference is made if the frozen ordinal is unavailable.
+    if 'trial_index' in test.rows.columns and 'stimulus_id' in test.rows.columns:
+        ordered = test.rows.sort_values(['session', 'trial_index'], kind='mergesort')
+        if ordered.duplicated(['session', 'trial_index']).any():
+            raise ValueError('Duplicate session/trial_index in frozen presentation metadata')
+        ordinal = np.empty(len(test.rows), dtype=np.int64)
+        ordinal[ordered.index.to_numpy(dtype=np.int64)] = (
+            ordered.groupby(['session', 'stimulus_id']).cumcount().to_numpy(dtype=np.int64))
+        values['session_repeat_index'] = ordinal
     if path.exists():
         # An interrupted run may have written predictions but not its layer
         # completion marker. Reuse only an exact match; never silently replace.
         with np.load(path, allow_pickle=False) as previous:
-            identical = set(previous.files) == set(values)
+            # Older scored archives lack this optional provenance field. They
+            # stay immutable and can be rescored with the explicit unaligned
+            # fallback; do not corrupt an already written checkpoint.
+            present = set(previous.files)
+            identical = (present == set(values) or
+                         present == set(values) - {'session_repeat_index'})
             if identical:
-                for name, expected in values.items():
+                for name in sorted(present):
+                    expected = values[name]
                     actual = previous[name]
                     same = (np.array_equal(actual, expected, equal_nan=True)
                             if expected.dtype.kind in 'fc' else np.array_equal(actual, expected))

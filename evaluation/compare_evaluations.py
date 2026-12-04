@@ -188,6 +188,8 @@ def summarize_protocols(scores, groups=None, measured_reliab=None,
     cadena_tracked = cadena(np.ones(width, bool))
 
     raw, n_raw = _stat(r, np.median)
+    sinz_raw = np.asarray(scores.get('sinz_corr_to_average', r), dtype=np.float64)
+    sinz_corr = np.nan_to_num(sinz_raw, nan=0.0)
     ceil, _ = _stat(rel, np.median)
 
     if measured_reliab is not None and reconstructed_reliab is not None:
@@ -232,6 +234,7 @@ def summarize_protocols(scores, groups=None, measured_reliab=None,
     # BBScore's BaseMetric floors raw ceilings <= 1e-6 to positive 1e-6.
     # The per-neuron scorer also matches its constant-response convention.
     bb_all = np.asarray(scores['bbscore_noise_corrected'], dtype=float)
+    bb_protocol = str(scores.get('bbscore_protocol', 'adapted'))
     bb, n_bb = _stat(bb_all, np.median)
     att, n_att = _stat(scores['pearson_noise_corrected'], np.median)
 
@@ -279,12 +282,20 @@ def summarize_protocols(scores, groups=None, measured_reliab=None,
                 'session_offset_sd_over_signal_sd')}
         reliability['sessions']['median_n_sessions'] = float(np.median(scores['n_sessions']))
     return dict(
-        metric_levels=METRIC_LEVELS,
+        metric_levels={**METRIC_LEVELS, **({
+            'bbscore_noise_corrected': 'formula_match (original balanced MUA)',
+            'bbscore_split_half_sb_reliability': 'formula_match (original balanced MUA)',
+            'bbscore_clipped_ceiling': 'formula_match (original balanced MUA)',
+            'bbscore_transformed_pearson': 'formula_match (original balanced MUA)',
+        } if bb_protocol == 'original_mua' else {})},
         reliability=reliability,
         population=population_accounting(scores, groups),
         cadena2024_formula_match=cadena_formula_match,
         cadena2024_tracked=cadena_tracked,
         brainscore2018=dict(raw_median_r=raw, ceiling_median=ceil, n_neurons=n_raw),
+        sinz_corr_to_average=dict(mean=float(sinz_corr.mean()) if width else None,
+                                  median=float(np.median(sinz_corr)) if width else None,
+                                  n_valid=int(np.isfinite(sinz_raw).sum()), n_neurons=width),
         **{('brainscore_current' if measured_reliab is not None
             else 'brainscore_current_adapted'): dict(
             reliability_source=reliability_source,
@@ -292,9 +303,13 @@ def summarize_protocols(scores, groups=None, measured_reliab=None,
                                               & ~(filter_reliab > RELIABILITY_THRESHOLD_BRAINSCORE))),
             ceiled=(float(np.mean([v['ceiled'] for v in per_group.values()]))
                     if per_group else None), per_group=per_group)},
-        bbscore_zwm=dict(ceiled_median=bb, n_neurons=n_bb,
+        bbscore_zwm=dict(protocol=bb_protocol, ceiled_median=bb, n_neurons=n_bb,
+                         split_scheme_counts={k:int(np.sum(scores['bbscore_split_scheme']==k))
+                             for k in np.unique(scores['bbscore_split_scheme'])},
                          n_nonpositive_ceiling=int(np.sum(
                              np.asarray(scores['bbscore_split_half_sb_reliability']) <= 0)),
+                         resampling=str(scores.get('bbscore_resampling', 'unknown')),
+                         definition='BBScore: transformed Pearson / mean split-half SB reliability (floor 1e-6)',
                          n_clipped_ceiling=int(np.sum(
                              np.asarray(scores['bbscore_split_half_sb_reliability']) <= 1e-6)),
                          per_group=_per_group(bb_all, groups, np.median)),
@@ -319,11 +334,14 @@ def _provenance(args):
                predictions_sha256=_sha256(args.predictions),
                scorer_sha256={f: _sha256(here / f) for f in
                               ('evaluation_protocols.py', 'compare_evaluations.py',
-                               'reliability_binding.py') if (here / f).is_file()},
+                               'reliability_binding.py', 'bbscore_original_mua.py',
+               'mua_input_formats.py') if (here / f).is_file()},
                splits=args.splits,
                brainscore_ceiling_splits=min(BRAINSCORE_SPLITS, args.splits),
                papale_balanced_draws=BALANCED_DRAWS,
-               min_repeated_images=args.min_repeated_images)
+               min_repeated_images=args.min_repeated_images,
+               bbscore_protocol=args.bbscore_protocol, bbscore_seed=args.seed,
+               bbscore_original_mua_rng='RandomState(seed), F then N, shared permutation per split')
     if args.reliability_export_dir:
         source = json.loads((Path(args.reliability_export_dir).expanduser()
                              / 'reliability_summary.json').read_text())['source']
@@ -335,6 +353,25 @@ def _provenance(args):
     return out
 
 
+
+def resolve_bbscore_protocol(requested, width, groups):
+    """Never quietly reinterpret an unidentified 1,024-column MUA as tracks."""
+    if requested != 'auto':
+        return requested
+    if width == 1024:
+        if groups is None:
+            raise ValueError('1,024 output columns with unknown F/N groups: refusing auto BBScore; '
+                             'pass --widths {"F":512,"N":512} for original MUA, '
+                             'or explicitly request --bbscore-protocol adapted for tracks')
+        groups = np.asarray(groups).astype(str)
+        if (groups.shape != (1024,) or
+                np.sum(groups == 'F') != 512 or np.sum(groups == 'N') != 512):
+            raise ValueError('1,024 columns do not identify the original 512 F + 512 N MUA '
+                             'cohort; set --bbscore-protocol adapted explicitly if these are tracks')
+        return 'original_mua'
+    return 'adapted'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--predictions', required=True, type=Path,
@@ -342,6 +379,9 @@ def main():
     parser.add_argument('--output', required=True, type=Path,
                         help='New .npz path for per-neuron protocol scores')
     parser.add_argument('--min-repeated-images', type=int, default=20)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--bbscore-protocol', choices=('auto','original_mua','adapted'),
+                        default='auto', help='Same BBScore equation for all neurons; source-exact dense split or ragged observation-aware split')
     parser.add_argument('--splits', type=int, default=50,
                         help='50 BBScore/attenuation draws by default; Brain-Score uses first 10; '
                              'Papale balanced reliability always uses 10 subsamples')
@@ -362,10 +402,19 @@ def main():
         parser.error('Output already exists; use a distinct versioned name')
     with np.load(args.predictions, allow_pickle=False) as arrays:
         fields = ('prediction', 'response', 'mask', 'image_id')
-        missing = set(fields) - set(arrays.files)
+        is_zwm_mua = 'response_repetitions' in arrays.files
+        missing = (set() if is_zwm_mua else set(fields) - set(arrays.files))
         if missing:
             parser.error(f'Missing required arrays: {sorted(missing)}')
-        ids = arrays['neuron_ids'] if 'neuron_ids' in arrays.files else None
+        if is_zwm_mua:
+            from .mua_input_formats import flatten_zwm_mua
+            flat = flatten_zwm_mua(arrays)
+        else:
+            flat = {key: arrays[key] for key in fields}
+            if 'repeat_index' in arrays.files:
+                flat['repeat_index'] = arrays['repeat_index']
+        ids = (arrays['neuron_ids'] if 'neuron_ids' in arrays.files
+               else flat.get('neuron_ids'))
         measured = (arrays['papale_reliab_measured']
                     if 'papale_reliab_measured' in arrays.files else None)
         reconstructed = (arrays['papale_reliab_exported_adapted']
@@ -391,13 +440,31 @@ def main():
                 parser.error('Existing exported reliability in NPZ disagrees with supplied export')
             reconstructed = external
         sessions = arrays['session'] if 'session' in arrays.files else None
-        scores = score_protocols(*(arrays[key] for key in fields),
+        session_repeat_index = (arrays['session_repeat_index']
+                                if 'session_repeat_index' in arrays.files else None)
+        groups = arrays['groups'] if 'groups' in arrays.files else flat.get('groups')
+        if groups is None and args.widths:
+            widths = json.loads(args.widths)
+            groups = np.concatenate([[a] * int(widths[a]) for a in ('F', 'N')])
+        if groups is None and ids is not None:
+            groups = np.asarray([str(item).split('/')[0] for item in ids])
+        try:
+            bb_protocol = resolve_bbscore_protocol(
+                args.bbscore_protocol, flat['prediction'].shape[1], groups)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if bb_protocol == 'original_mua' and args.splits != 50:
+            parser.error('Original MUA BBScore requires 50 shared split-half draws')
+        if bb_protocol == 'original_mua' and 'repeat_index' not in flat:
+            parser.error('Original MUA BBScore needs repeat_index in saved predictions; refusing adapted fallback')
+        scores = score_protocols(*(flat[key] for key in fields),
                                  min_repeated_images=args.min_repeated_images,
-                                 splits=args.splits, neuron_ids=ids, sessions=sessions)
-        groups = arrays['groups'] if 'groups' in arrays.files else None
-    if groups is None and args.widths:
-        widths = json.loads(args.widths)
-        groups = np.concatenate([[a] * int(widths[a]) for a in ('F', 'N')])
+                                 splits=args.splits, seed=args.seed,
+                                 neuron_ids=ids, sessions=sessions,
+                                 repeat_index=flat.get('repeat_index'),
+                                 session_repeat_index=session_repeat_index, groups=groups,
+                                 bbscore_protocol=bb_protocol)
+        args.bbscore_protocol = bb_protocol
     if groups is not None and len(groups) != len(scores['raw_repeated_pearson']):
         parser.error('groups length does not match the neuron count')
     # Summarise (and run the export consistency check) BEFORE writing anything,
