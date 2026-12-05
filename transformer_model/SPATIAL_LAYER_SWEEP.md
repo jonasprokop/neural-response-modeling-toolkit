@@ -80,13 +80,16 @@ Re-running `init` with identical arguments is safe.
 qsub -J '0-3%2' "$CODE/jobs/zwm_sweep_extract_gpu.pbs"
 ```
 
-Four independent, resumable extraction shards. This intentionally skips writing layer-3 features but includes its hook
-during the mandatory first-chunk **bitwise equivalence audit** in each shard:
-`ZWMLayerBank` layer 3 must equal the original `ZWMFeatures` layer-3
-activations exactly, or extraction stops. All 12 blocks run in one upstream
-`single_image_forward()` per RGB image. Every `.npz` chunk is atomically written as validated FP32
-features. A rerun verifies existing chunks before skipping them. Run extraction
-in ZWM repo's working directory; the PBS script handles that.
+Four independent, resumable extraction shards, preserving all existing layer-3
+features. **Equivalence proof v2** replaces the old invalid historical bitwise
+check: the original single-hook is repeated twice on the same GPU, then its
+output is compared bitwise with the bank on that GPU. Independently, the live
+bank is compared with historical layer-3 features using relative L2, cosine,
+and a per-image residual normalized by the median inter-image distance.
+The latter requires explicit calibrated tolerances. A different GPU may change
+BF16 outputs without changing the model pipeline. Existing feature chunks are
+verified and skipped, including complete shards 1 and 3. Read the protocol and
+PBS instructions in `SWEEP_EQUIVALENCE_V2.md` **before** restarting extraction.
 
 ## 2. Stream each new FP64 Gram and validate 300 sampled rows
 

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import socket
 from pathlib import Path
 
 import numpy as np
@@ -137,46 +139,277 @@ def init(root, *, config, bbscore_root, mua_root, base_source,
           f'{len(base["train_ids"])+len(base["test_ids"])} stimuli', flush=True)
 
 
-def _equivalence_proof(root, frozen, *, shard_index):
-    """Verify a persisted exact bank-vs-single-hook result for shard's first chunk."""
-    reference = json.loads((Path(frozen['base_source'])/'protocol.json').read_text())
+PROOF_SCHEMA = 'zwm-bank-single-hook-same-gpu-v2'
+POLICY_SCHEMA = 'zwm-layer3-cross-hardware-policy-v2'
+
+
+def _audit_dir(root):
+    return Path(root) / 'bank_layer3_equivalence'
+
+
+def _hardware():
+    import torch
+    return dict(host=socket.gethostname(), pbs_jobid=os.environ.get('PBS_JOBID'),
+                torch_version=str(torch.__version__), cuda_version=str(torch.version.cuda),
+                gpu_model=(torch.cuda.get_device_name(0) if torch.cuda.is_available() else None))
+
+
+def _policy(root, frozen):
+    path = _audit_dir(root) / 'policy_v2.json'
+    if not path.is_file():
+        raise FileNotFoundError(f'No calibrated cross-hardware policy: {path}; run diagnose for all shards, then set-policy')
+    obj = json.loads(path.read_text())
+    if (obj.get('schema') != POLICY_SCHEMA
+            or obj.get('base_protocol_sha256') != frozen['base_protocol_sha256']
+            or not np.isfinite(obj.get('max_historical_pair_ratio', float('nan')))
+            or not 0 <= obj['max_historical_pair_ratio'] < 1
+            or not np.isfinite(obj.get('min_historical_cosine', float('nan')))
+            or not -1 <= obj['min_historical_cosine'] <= 1):
+        raise ValueError(f'Invalid historical equivalence policy: {path}')
+    for shard, expected_hash in obj.get('calibrated_diagnostics_sha256', {}).items():
+        diagnostic = _audit_dir(root) / f'diagnostic_shard_{shard}.v2.json'
+        if not diagnostic.is_file() or sha256_file(str(diagnostic)) != expected_hash:
+            raise ValueError(f'Calibration diagnostic changed or missing: {diagnostic}')
+    if len(obj.get('calibrated_diagnostics_sha256', {})) != frozen['extract_shards']:
+        raise ValueError('Historical equivalence policy does not cover every shard')
+    return obj, sha256_file(str(path))
+
+
+def set_policy(root, *, max_ratio, min_cosine):
+    """Explicit, human-calibrated tolerance. Never silently infer from two failures."""
+    frozen = _frozen(root)
+    if not (np.isfinite(max_ratio) and 0 <= max_ratio < 1
+            and np.isfinite(min_cosine) and -1 <= min_cosine <= 1):
+        raise ValueError('Require 0 <= max_ratio < 1 and -1 <= min_cosine <= 1')
+    diagnostics = {}
+    for shard in range(frozen['extract_shards']):
+        f = _audit_dir(root) / f'diagnostic_shard_{shard}.v2.json'
+        d = json.loads(f.read_text())
+        if (d.get('schema') != PROOF_SCHEMA or not d.get('single_repeat_bitwise')
+                or not d.get('single_bank_bitwise')
+                or d.get('source_protocol_sha256') != frozen['base_protocol_sha256']):
+            raise ValueError(f'Shard {shard} same-GPU diagnostics are not bitwise deterministic')
+        diagnostics[str(shard)] = sha256_file(str(f))
+    obj = dict(schema=POLICY_SCHEMA,
+               base_protocol_sha256=frozen['base_protocol_sha256'],
+               max_historical_pair_ratio=float(max_ratio),
+               min_historical_cosine=float(min_cosine),
+               calibrated_diagnostics_sha256=diagnostics)
+    path = _audit_dir(root) / 'policy_v2.json'
+    if path.exists() and json.loads(path.read_text()) != obj:
+        raise ValueError('Calibration policy already exists and differs; do not silently overwrite it')
+    if not path.exists():
+        _atomic_json(path, obj)
+    print(json.dumps(obj, indent=2), flush=True)
+
+
+def _proof_reference(root, frozen, *, shard_index):
+    reference = json.loads((Path(frozen['base_source']) / 'protocol.json').read_text())
     entries = list(_chunk_spec(reference))
-    if shard_index >= len(entries):
-        raise ValueError('More shards than feature chunks')
+    if not 0 <= shard_index < min(frozen['extract_shards'], len(entries)):
+        raise ValueError('Invalid extraction shard for proof')
     start, ids = entries[shard_index]
-    path = Path(root)/'bank_layer3_equivalence'/f'shard_{shard_index}.json'
-    expected = dict(schema='zwm-bank-single-hook-bitwise-v1',
-                    layer_index=BASE_LAYER, layer=LAYERS[BASE_LAYER],
-                    shard_index=shard_index, chunk_start=start,
-                    n_images=len(ids),
-                    source_protocol_sha256=frozen['base_protocol_sha256'],
-                    source_chunk_sha256=sha256_file(str(
-                        Path(frozen['base_source'])/'spatial_chunks'/f'{start:07d}.npz')))
-    if path.exists():
-        if json.loads(path.read_text()) != expected:
-            raise ValueError(f'Stale or invalid layer-3 equivalence proof: {path}')
-        return True, path, expected
-    return False, path, expected
+    source_chunk = Path(frozen['base_source'])/'spatial_chunks'/f'{start:07d}.npz'
+    return (reference, start, ids,
+            dict(schema=PROOF_SCHEMA, layer_index=BASE_LAYER,
+                 layer=LAYERS[BASE_LAYER], shard_index=shard_index,
+                 chunk_start=start, n_images=len(ids),
+                 source_protocol_sha256=frozen['base_protocol_sha256'],
+                 source_chunk_sha256=sha256_file(str(source_chunk))))
+
+
+def _equivalence_proof(root, frozen, *, shard_index):
+    """Proof v2 requires same-GPU equality AND calibrated historical closeness.
+
+    Original v1 proof files are intentionally ignored and preserved.
+    """
+    policy, policy_sha = _policy(root, frozen)
+    _, _, _, expected = _proof_reference(root, frozen, shard_index=shard_index)
+    expected['policy_sha256'] = policy_sha
+    path = _audit_dir(root) / f'shard_{shard_index}.v2.json'
+    if not path.exists():
+        return False, path, expected
+    saved = json.loads(path.read_text())
+    if any(saved.get(k) != v for k, v in expected.items()):
+        raise ValueError(f'Stale or invalid layer-3 v2 equivalence proof: {path}')
+    if not (saved.get('single_repeat_bitwise') is True
+            and saved.get('single_bank_bitwise') is True
+            and saved.get('historical_pair_ratio_max', float('inf')) <= policy['max_historical_pair_ratio']
+            and saved.get('historical_min_image_cosine', -2.) >= policy['min_historical_cosine']):
+        raise ValueError(f'Layer-3 proof metrics fail the frozen policy: {path}')
+    return True, path, expected
+
+
+def _cross_hardware_metrics(stored, current):
+    """Scale residuals by median distance among *different* stored images."""
+    if stored.shape != current.shape or stored.ndim != 2 or not np.isfinite(current).all():
+        raise ValueError('Layer 3 live/stored dimensions or finiteness differ')
+    x, y = stored.astype(np.float64), current.astype(np.float64)
+    baseline_sq = np.sum(x * x, axis=1)
+    pair_sq = np.maximum(baseline_sq[:, None] + baseline_sq[None, :] - 2 * x @ x.T, 0.)
+    pair = np.sqrt(pair_sq[np.triu_indices(len(x), k=1)])
+    baseline = float(np.median(pair)) if len(pair) else 0.
+    residual = np.linalg.norm(y - x, axis=1)
+    if baseline <= 0:
+        if np.any(residual > 0):
+            raise ValueError('Historical diagnostic has zero inter-image distance and nonzero residual')
+        ratios = np.zeros_like(residual)
+    else:
+        ratios = residual / baseline
+    norm_y = np.linalg.norm(y, axis=1)
+    norm_x = np.linalg.norm(x, axis=1)
+    dot = np.einsum('ij,ij->i', x, y)
+    cosine = np.where((norm_x * norm_y) > 0, dot / np.maximum(norm_x * norm_y, 1e-300),
+                      np.where((norm_x == 0) & (norm_y == 0), 1., 0.))
+    return dict(historical_pairwise_median_l2=baseline,
+                historical_pair_ratio_max=float(np.max(ratios)),
+                historical_pair_ratio_median=float(np.median(ratios)),
+                historical_min_image_cosine=float(np.min(np.clip(cosine, -1, 1))),
+                historical_relative_l2=float(np.linalg.norm(y - x) / max(np.linalg.norm(x), 1e-300)),
+                historical_max_abs=float(np.max(np.abs(y - x))))
+
+
+def diagnose_shard(root, *, shard_index, create_proof=False):
+    """Independent same-GPU single-repeat and single-hook/bank checks, 16 images.
+
+    Never touches feature chunks, including already completed shards 1 and 3.
+    """
+    from .backbones import ZWMFeatures, ZWMLayerBank
+
+    frozen = _frozen(root)
+    reference, start, ids, expected = _proof_reference(root, frozen, shard_index=shard_index)
+    policy = policy_sha = None
+    if create_proof:
+        policy, policy_sha = _policy(root, frozen)
+        already, path, _ = _equivalence_proof(root, frozen, shard_index=shard_index)
+        if already:
+            prior = json.loads(path.read_text()).get('runtime', {})
+            live = _hardware()
+            fields = ('gpu_model', 'torch_version', 'cuda_version')
+            if all(prior.get(k) == live.get(k) for k in fields):
+                print(f'V2 PROOF ALREADY VALID shard={shard_index}: {path}', flush=True)
+                return
+            print(f'REVALIDATING proof on different GPU/software shard={shard_index}', flush=True)
+    bc = reference['source_config']['model']['backbone']
+    image_root = Path(reference['source_config']['data']['image_root'])
+    single = bank = None
+    first, again, multi = [], [], []
+    try:
+        single = ZWMFeatures(bc['model_ref'], repo_root=bc['repo_root'],
+                             layer=LAYERS[BASE_LAYER], pooling='flatten')
+        bank = ZWMLayerBank(bc['model_ref'], repo_root=bc['repo_root'],
+                            layers=LAYERS, pooling='flatten')
+        for stim in ids:
+            path = _safe_image(image_root, reference['images'][stim][0])
+            with Image.open(path) as src:
+                image = src.convert('RGB')
+                a = np.asarray(single.extract(image), dtype=np.float32)
+                b = np.asarray(single.extract(image), dtype=np.float32)
+                c = np.asarray(bank.extract(image)[BASE_LAYER], dtype=np.float32)
+            shape = (1, reference['width'])
+            if any(z.shape != shape or not np.isfinite(z).all() for z in (a, b, c)):
+                raise ValueError(f'Invalid live features for stimulus {stim}')
+            first.append(a[0]); again.append(b[0]); multi.append(c[0])
+    finally:
+        if single is not None:
+            single.close()
+        if bank is not None:
+            bank.close()
+    first, again, multi = [np.stack(items) for items in (first, again, multi)]
+    original = _read_chunk(Path(frozen['base_source']) / 'spatial_chunks' / f'{start:07d}.npz',
+                           ids, reference['width'])
+    metrics = dict(single_repeat_bitwise=bool(np.array_equal(first, again)),
+                   single_bank_bitwise=bool(np.array_equal(first, multi)),
+                   single_repeat_max_abs=float(np.max(np.abs(first.astype('float64') - again))),
+                   single_bank_max_abs=float(np.max(np.abs(first.astype('float64') - multi))),
+                   **_cross_hardware_metrics(original, multi))
+    result = dict(expected, **metrics, runtime=_hardware())
+    diagnostic = _audit_dir(root) / f'diagnostic_shard_{shard_index}.v2.json'
+    if create_proof and diagnostic.exists():
+        # Calibration artifacts are immutable after the policy was created.
+        # Other-GPU proof runs are retained separately, not silently replacing
+        # the evidence used to calibrate the policy.
+        history = _audit_dir(root) / 'diagnostic_history_v2'
+        history.mkdir(parents=True, exist_ok=True)
+        fingerprint = (result['runtime'].get('gpu_model') or 'unknown').replace(' ', '_').replace('/', '_')
+        jobid = (result['runtime'].get('pbs_jobid') or 'interactive').replace('/', '_')
+        extra = history / f'diagnostic_shard_{shard_index}.{fingerprint}.{jobid}.json'
+        if extra.exists() and json.loads(extra.read_text()) != result:
+            raise ValueError(f'Conflicting diagnostic run record: {extra}')
+        if not extra.exists():
+            _atomic_json(extra, result)
+    else:
+        _atomic_json(diagnostic, result)
+    print(json.dumps(result, indent=2), flush=True)
+    if create_proof:
+        if not metrics['single_repeat_bitwise'] or not metrics['single_bank_bitwise']:
+            raise ValueError('Same-GPU inference is not bitwise stable; calibrate a separate numerical gate')
+        if (metrics['historical_pair_ratio_max'] > policy['max_historical_pair_ratio']
+                or metrics['historical_min_image_cosine'] < policy['min_historical_cosine']):
+            raise ValueError('Historical representation exceeds calibrated policy')
+        proof = dict(result, policy_sha256=policy_sha)
+        path = _audit_dir(root) / f'shard_{shard_index}.v2.json'
+        if path.exists():
+            previous = json.loads(path.read_text())
+            if previous != proof:
+                history = _audit_dir(root) / 'proof_history_v2'
+                history.mkdir(parents=True, exist_ok=True)
+                name = sha256_file(str(path))[:16]
+                archived = history / f'shard_{shard_index}.{name}.json'
+                if not archived.exists():
+                    _atomic_json(archived, previous)
+        _atomic_json(path, proof)
+        print(f'V2 PROOF PASS shard={shard_index} images={len(ids)} file={path}', flush=True)
 
 
 def verify_equivalence(root):
-    """Mandatory for Gram construction and later novel-image inference."""
+    """Mandatory v2 proof for each of the four frozen extraction shards."""
     frozen = _frozen(root)
     for shard in range(frozen['extract_shards']):
         exists, path, _ = _equivalence_proof(root, frozen, shard_index=shard)
         if not exists:
-            raise FileNotFoundError(f'Layer-3 bank/single-hook equivalence missing: {path}')
-    print(f'Layer-3 BANK equivalence verified for {frozen["extract_shards"]} shards',
+            raise FileNotFoundError(f'Layer-3 v2 same-GPU equivalence missing: {path}')
+    print(f'Layer-3 v2 BANK equivalence verified for {frozen["extract_shards"]} shards',
           flush=True)
 
 
-def extract(root, *, shard_index):
-    """Capture 11 missing layers in one ZWM forward per stimulus.
+def _provenance_file(root, shard):
+    return Path(root) / 'extraction_provenance_v2' / f'shard_{shard}.json'
 
-    Also audit the FIRST chunk assigned to EACH shard against the immutable
-    original ZWMFeatures layer-3 chunk, bit-for-bit. The 12-layer bank uses
-    the very same upstream preprocessing/single_image_forward as training.
-    """
+
+def _record_chunk_provenance(root, frozen, *, shard_index, start, layers):
+    """Attribute only chunks written by THIS process, not preexisting chunks."""
+    path = _provenance_file(root, shard_index)
+    if path.is_file():
+        obj = json.loads(path.read_text())
+        if (obj.get('schema') != 'zwm-sweep-chunk-origin-v2'
+                or obj.get('source_protocol_sha256') != frozen['base_protocol_sha256']):
+            raise ValueError(f'Incompatible chunk provenance manifest: {path}')
+    else:
+        obj = dict(schema='zwm-sweep-chunk-origin-v2', shard_index=shard_index,
+                   source_protocol_sha256=frozen['base_protocol_sha256'], chunks={})
+    runtime = _hardware()
+    entry = obj['chunks'].setdefault(str(start), {})
+    for layer in layers:
+        key = str(layer)
+        if key in entry and entry[key] != runtime:
+            raise ValueError(f'Conflicting provenance for shard {shard_index}, chunk {start}, layer {layer}')
+        entry[key] = runtime
+    _atomic_json(path, obj)
+
+
+def _validate_chunk_provenance(root, *, shard_index):
+    """Old chunks without manifests are not retroactively attributed to a new GPU."""
+    path = _provenance_file(root, shard_index)
+    if path.is_file():
+        print(f'Chunk provenance: {path}; pre-v2 chunks have unknown historical GPU', flush=True)
+    else:
+        print(f'Legacy shard {shard_index}: no per-chunk provenance yet; old PBS logs are authoritative',
+              flush=True)
+
+
+def extract(root, *, shard_index):
+    """Write missing layers only; same-GPU v2 gate precedes all new extraction."""
     from .backbones import ZWMLayerBank
 
     root = Path(root).resolve()
@@ -185,6 +418,16 @@ def extract(root, *, shard_index):
     if not 0 <= shard_index < shards:
         raise ValueError(f'Extraction shard must be in [0,{shards})')
     reference = json.loads((Path(frozen['base_source']) / 'protocol.json').read_text())
+    # A dedicated prove-shard job is enough for completed 1/3; don't stream
+    # hundreds of gigabytes of already-valid layer chunks to regenerate proof.
+    proved, _, _ = _equivalence_proof(root, frozen, shard_index=shard_index)
+    if proved:
+        previous = json.loads((_audit_dir(root) / f'shard_{shard_index}.v2.json').read_text())
+        live = _hardware()
+        keys = ('gpu_model', 'torch_version', 'cuda_version')
+        proved = all(previous.get('runtime', {}).get(k) == live.get(k) for k in keys)
+    if not proved:
+        diagnose_shard(root, shard_index=shard_index, create_proof=True)
     sources = {}
     for layer in SWEEP_LAYERS:
         src, _, _ = layer_dirs(root, layer, frozen)
@@ -195,17 +438,10 @@ def extract(root, *, shard_index):
     bc = reference['source_config']['model']['backbone']
     image_root = Path(reference['source_config']['data']['image_root'])
     model = None
-    bank_indices = tuple(range(len(LAYERS)))
     try:
         for chunk_number, (start, ids) in enumerate(_chunk_spec(reference)):
             if chunk_number % shards != shard_index:
                 continue
-            first_chunk = (chunk_number == shard_index)
-            needs_audit = False
-            if first_chunk:
-                proved, proof_path, expected_proof = _equivalence_proof(
-                    root, frozen, shard_index=shard_index)
-                needs_audit = not proved
             missing = []
             for layer in SWEEP_LAYERS:
                 dest = sources[layer] / 'spatial_chunks' / f'{start:07d}.npz'
@@ -213,54 +449,36 @@ def extract(root, *, shard_index):
                     _read_chunk(dest, ids, reference['width'])
                 else:
                     missing.append(layer)
-            if not missing and not needs_audit:
+            if not missing:
                 continue
             if model is None:
-                # Include original layer 3 in the same forward, never refit it.
-                model = ZWMLayerBank(
-                    bc['model_ref'], repo_root=bc['repo_root'],
-                    layers=[LAYERS[i] for i in bank_indices], pooling='flatten')
-            arrays = {layer: np.empty((len(ids), reference['width']),
-                                      dtype=np.float32) for layer in missing}
-            audited = (np.empty((len(ids), reference['width']),
-                                dtype=np.float32) if needs_audit else None)
+                model = ZWMLayerBank(bc['model_ref'], repo_root=bc['repo_root'],
+                                     layers=LAYERS, pooling='flatten')
+            arrays = {layer: np.empty((len(ids), reference['width']), dtype=np.float32)
+                      for layer in missing}
             for row, stim in enumerate(ids):
                 path = _safe_image(image_root, reference['images'][stim][0])
-                with Image.open(path) as image:
-                    values = model.extract(image.convert('RGB'))
-                if len(values) != len(bank_indices):
+                with Image.open(path) as src:
+                    values = model.extract(src.convert('RGB'))
+                if len(values) != len(LAYERS):
                     raise ValueError('Layer bank returned an incorrect layer count')
-                for layer, value in zip(bank_indices, values):
-                    if layer not in arrays and not (needs_audit and layer == BASE_LAYER):
-                        continue
-                    arr = np.asarray(value, dtype=np.float32)
+                for layer in missing:
+                    arr = np.asarray(values[layer], dtype=np.float32)
                     if arr.shape != (1, reference['width']) or not np.isfinite(arr).all():
                         raise ValueError(f'Invalid spatial activation: layer {layer}, stimulus {stim}')
-                    if layer == BASE_LAYER:
-                        audited[row] = arr[0]
-                    else:
-                        arrays[layer][row] = arr[0]
-            if needs_audit:
-                original_chunk = Path(frozen['base_source'])/'spatial_chunks'/f'{start:07d}.npz'
-                original = _read_chunk(original_chunk, ids, reference['width'])
-                if not np.array_equal(audited, original):
-                    difference = np.max(np.abs(audited.astype(np.float64) - original))
-                    raise ValueError(f'Layer-3 ZWMLayerBank/ZWMFeatures MISMATCH on '
-                                     f'shard {shard_index}, chunk {start}: max_abs={difference}; '
-                                     'ABORT extraction; do not compare mixed feature pipelines')
-                _atomic_json(proof_path, expected_proof)
-                print(f'BITWISE LAYER-3 EQUIVALENCE PASS shard={shard_index} '
-                      f'chunk={start} rows={len(ids)}', flush=True)
+                    arrays[layer][row] = arr[0]
             for layer in missing:
                 dest = sources[layer] / 'spatial_chunks' / f'{start:07d}.npz'
-                _atomic_npz(dest, stimulus_ids=np.asarray(ids),
-                            features=arrays[layer])
+                _atomic_npz(dest, stimulus_ids=np.asarray(ids), features=arrays[layer])
+            _record_chunk_provenance(root, frozen, shard_index=shard_index,
+                                     start=start, layers=missing)
             print(f'EXTRACT shard={shard_index}/{shards}, '
                   f'images={start+len(ids)}/{len(reference["train_ids"])+len(reference["test_ids"])} '
                   f'wrote_layers={missing}', flush=True)
     finally:
         if model is not None:
             model.close()
+    _validate_chunk_provenance(root, shard_index=shard_index)
 
 
 def status(root):
@@ -368,7 +586,7 @@ def report(root):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--phase',required=True,
-                    choices=('init','extract','verify-equivalence','status','report'))
+                    choices=('init','extract','diagnose','set-policy','prove-shard','verify-equivalence','status','report'))
     ap.add_argument('--root',required=True,help='Sweep root within Singularity')
     ap.add_argument('--config',help='Frozen original MUA config (init only)')
     ap.add_argument('--bbscore-root',help='Pinned BBScore checkout (init only)')
@@ -378,6 +596,8 @@ def main(argv=None):
     ap.add_argument('--base-tracked',help='Existing layer-3 tracked output (init only)')
     ap.add_argument('--shards',type=int,default=4)
     ap.add_argument('--shard-index',type=int,default=0)
+    ap.add_argument('--max-historical-ratio',type=float)
+    ap.add_argument('--min-historical-cosine',type=float,default=0.)
     args = ap.parse_args(argv)
     if args.phase == 'init':
         needed = ('config','bbscore_root','mua_root','base_source',
@@ -391,6 +611,15 @@ def main(argv=None):
              shards=args.shards)
     elif args.phase == 'extract':
         extract(args.root,shard_index=args.shard_index)
+    elif args.phase == 'diagnose':
+        diagnose_shard(args.root,shard_index=args.shard_index)
+    elif args.phase == 'prove-shard':
+        diagnose_shard(args.root,shard_index=args.shard_index,create_proof=True)
+    elif args.phase == 'set-policy':
+        if args.max_historical_ratio is None:
+            ap.error('--max-historical-ratio is required for set-policy')
+        set_policy(args.root,max_ratio=args.max_historical_ratio,
+                   min_cosine=args.min_historical_cosine)
     elif args.phase == 'verify-equivalence':
         verify_equivalence(args.root)
     elif args.phase == 'status':

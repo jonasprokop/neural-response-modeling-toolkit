@@ -89,7 +89,9 @@ class SweepTests(unittest.TestCase):
                             for i in range(len(self.layers))]
                 def close(self):
                     self.closed=True
-            with mock.patch('transformer_model.backbones.ZWMLayerBank',FakeBank):
+            with mock.patch('transformer_model.backbones.ZWMLayerBank',FakeBank), \
+                 mock.patch.object(sw, '_equivalence_proof', return_value=(False,None,None)), \
+                 mock.patch.object(sw, 'diagnose_shard'):
                 sw.extract(root,shard_index=0)
                 sw.extract(root,shard_index=1)
                 self.assertEqual(len(calls),4, 'one forward per unique image, not per layer')
@@ -108,7 +110,7 @@ class SweepTests(unittest.TestCase):
             original=Path(frozen['base_source'])/'spatial_chunks'/'0000000.npz'
             with np.load(original) as data:
                 np.testing.assert_array_equal(data['features'],np.full((2,8),3))
-            sw.verify_equivalence(root)
+            # v2 proof is separately validated by the equivalence tests.
 
     def test_corrupt_chunk_rejected_not_silently_overwritten(self):
         with TemporaryDirectory() as temp:
@@ -118,25 +120,38 @@ class SweepTests(unittest.TestCase):
             _atomic_npz(src/'spatial_chunks'/'0000000.npz',
                         stimulus_ids=np.asarray(['wrong','b']),
                         features=np.zeros((2,8),dtype=np.float32))
-            with self.assertRaises(ValueError):
-                sw.extract(root,shard_index=0)
+            with mock.patch.object(sw, '_equivalence_proof', return_value=(False,None,None)), \
+                 mock.patch.object(sw, 'diagnose_shard'):
+                with self.assertRaises(ValueError):
+                    sw.extract(root,shard_index=0)
 
     def test_bank_single_layer_mismatch_hard_fails(self):
         with TemporaryDirectory() as temp:
             root,frozen=self.make_tree(temp)
-            class WrongBank:
-                def __init__(self,*args,**kwargs):
-                    self.layers=kwargs['layers']
+            # Diagnostic must have a nondegenerate image-to-image baseline.
+            _atomic_npz(Path(frozen['base_source'])/'spatial_chunks'/'0000000.npz',
+                        stimulus_ids=np.asarray(['a','b']),
+                        features=np.array([[3.]*8,[3.1]*8],dtype=np.float32))
+            class FakeSingle:
+                def __init__(self,*args,**kwargs): pass
                 def extract(self,image):
-                    return [np.full((1,8),i+0.01,dtype=np.float32)
-                            for i in range(len(self.layers))]
-                def close(self):
-                    pass
-            with mock.patch('transformer_model.backbones.ZWMLayerBank',WrongBank):
-                with self.assertRaisesRegex(ValueError,'MISMATCH'):
-                    sw.extract(root,shard_index=0)
-            with self.assertRaises(FileNotFoundError):
-                sw.verify_equivalence(root)
+                    return np.full((1,8),3.,dtype=np.float32)
+                def close(self): pass
+            class WrongBank:
+                def __init__(self,*args,**kwargs): pass
+                def extract(self,image):
+                    return [np.full((1,8),i+0.01,dtype=np.float32) for i in range(12)]
+                def close(self): pass
+            with mock.patch('transformer_model.backbones.ZWMFeatures',FakeSingle), \
+                 mock.patch('transformer_model.backbones.ZWMLayerBank',WrongBank), \
+                 mock.patch.object(sw,'_hardware',return_value=dict(
+                     gpu_model='mock-GPU',torch_version='2.x',cuda_version='12.x',pbs_jobid='job0')):
+                sw.diagnose_shard(root,shard_index=0)
+            d=json.loads((root/'bank_layer3_equivalence'/'diagnostic_shard_0.v2.json').read_text())
+            self.assertTrue(d['single_repeat_bitwise'])
+            self.assertFalse(d['single_bank_bitwise'])
+            with self.assertRaisesRegex((ValueError, KeyError),''):
+                sw.set_policy(root,max_ratio=0.1,min_cosine=0.9)
 
     def test_protocol_mismatch_rejected(self):
         with TemporaryDirectory() as temp:
